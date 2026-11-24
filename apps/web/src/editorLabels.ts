@@ -16,6 +16,7 @@ export function editorLabelForPlatform(
     return getLocalFileManagerName(platform, resolve);
   }
 
+  if (editorId === "default-editor") return resolve(msg("Default editor"));
   return (
     editorLabels.get(editorId) ?? resolve(msg("Editor", { $context: "noun, a code editor app" }))
   );
@@ -25,6 +26,7 @@ export function openInEditorMenuLabel(
   editorId: EditorId | null,
   resolve: MessageResolver = m,
 ): string {
+  if (editorId === "default-editor") return resolve(msg("Open in default editor"));
   return editorId === null || editorId === "file-manager"
     ? resolve(msg("Open in editor"))
     : resolve(

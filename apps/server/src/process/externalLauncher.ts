@@ -17,6 +17,8 @@ import {
 import { resolveEditorCommand } from "@t3tools/shared/editor";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isCommandAvailable, resolveSpawnCommand } from "@t3tools/shared/shell";
+import { allEditors, getEditor } from "env-editor";
+import { getEditorInfo } from "open-editor";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -109,6 +111,8 @@ const BrowserLaunchEnvConfig = Config.all({
 }).pipe(Config.map(compactEnv));
 
 const CommandLookupEnvConfig = Config.all({
+  EDITOR: Config.String("EDITOR").pipe(Config.option),
+  VISUAL: Config.String("VISUAL").pipe(Config.option),
   PATH: Config.String("PATH").pipe(Config.option),
   Path: Config.String("Path").pipe(Config.option),
   path: Config.String("path").pipe(Config.option),
@@ -458,6 +462,57 @@ function buildBrowserLaunch(
   };
 }
 
+const resolveDefaultEditorLaunch = Effect.fn("externalLauncher.resolveDefaultEditorLaunch")(
+  function* (
+    target: string,
+    platform: NodeJS.Platform,
+    env: NodeJS.ProcessEnv,
+    position?: LaunchEditorInput["position"],
+  ) {
+    const command = env.VISUAL?.trim() || env.EDITOR?.trim();
+    if (platform !== "linux" || !command || !hasGraphicalLinuxSession(env)) {
+      return Option.none();
+    }
+    if (!(yield* isCommandAvailable(command, { env }))) return Option.none();
+
+    const editor = getEditor(command);
+    // Unknown editors need a terminal because neither library can establish their launch mode.
+    const isTerminalEditor =
+      allEditors().find((known) => known.id === editor.id)?.isTerminalEditor ?? true;
+
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parsed =
+      position === undefined && !(yield* fs.exists(target).pipe(Effect.orElseSucceed(() => false)))
+        ? parseTargetPathAndPosition(target)
+        : Option.none();
+    const filePath = path.resolve(
+      Option.getOrElse(
+        Option.map(parsed, (value) => value.path),
+        () => target,
+      ),
+    );
+    const line =
+      position?.line ?? Option.getOrUndefined(Option.map(parsed, (value) => Number(value.line)));
+    const column =
+      position?.column ??
+      Option.getOrUndefined(Option.flatMap(parsed, (value) => Option.map(value.column, Number)));
+    const args =
+      line === undefined
+        ? [filePath]
+        : getEditorInfo([{ file: filePath, line, column: column ?? 1 }], { editor: command })
+            .arguments;
+    if (!isTerminalEditor) {
+      return Option.some({ command, args });
+    }
+    if (!(yield* isCommandAvailable("xdg-terminal-exec", { env }))) return Option.none();
+    return Option.some({
+      command: "xdg-terminal-exec",
+      args: ["--", command, ...args],
+    });
+  },
+);
+
 const buildAvailableEditors = Effect.fn("externalLauncher.buildAvailableEditors")(function* (
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
@@ -469,6 +524,12 @@ const buildAvailableEditors = Effect.fn("externalLauncher.buildAvailableEditors"
   const available: EditorId[] = [];
 
   for (const editor of EDITORS) {
+    if (editor.id === "default-editor") {
+      if (Option.isSome(yield* resolveDefaultEditorLaunch("/", platform, env))) {
+        available.push(editor.id);
+      }
+      continue;
+    }
     if (editor.commands === null) {
       if ((yield* resolveUsableFileManagerCommand(platform, env)) !== undefined) {
         available.push(editor.id);
@@ -544,6 +605,14 @@ const resolveEditorLaunch = Effect.fn("resolveEditorLaunch")(function* (
   const editorDef = EDITORS.find((editor) => editor.id === input.editor);
   if (!editorDef) {
     return yield* new ExternalLauncherUnknownEditorError({ editor: input.editor });
+  }
+
+  if (editorDef.id === "default-editor") {
+    const launch = yield* resolveDefaultEditorLaunch(input.cwd, platform, env, input.position);
+    if (Option.isNone(launch)) {
+      return yield* new ExternalLauncherUnsupportedEditorError({ editor: input.editor });
+    }
+    return { editor: editorDef.id, target: input.cwd, ...launch.value };
   }
 
   const target = input.cwd;

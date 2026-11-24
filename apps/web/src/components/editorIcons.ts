@@ -1,5 +1,5 @@
 import type { EditorId } from "@t3tools/contracts";
-import { FolderClosedIcon } from "lucide-react";
+import { FolderClosedIcon, SquareTerminalIcon } from "lucide-react";
 
 import { isMacPlatform, isWindowsPlatform } from "~/lib/utils";
 import {
@@ -139,6 +139,7 @@ export function editorIconOptions(platform: string): ReadonlyArray<EditorIconOpt
       value: "webstorm",
       kind: "brand",
     },
+    { Icon: SquareTerminalIcon, value: "default-editor", kind: "generic" },
     {
       Icon: isMacPlatform(platform)
         ? FinderIcon
