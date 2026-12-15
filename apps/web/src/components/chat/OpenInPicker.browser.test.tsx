@@ -250,6 +250,36 @@ describe("remote editor links", () => {
     expect(menuItems()[0]!.getAttribute("aria-disabled")).toBe("true");
     expect(state.openUrl).not.toHaveBeenCalled();
   });
+
+  it("offers default-editor only for threads on the local machine", async () => {
+    await using fixture = await setup();
+    const { renderPicker, byLabel, primaryButton, menuItems, click } = fixture;
+    state.allowed.add(selected);
+
+    await renderPicker(["default-editor", "vscode"]);
+    await click(byLabel("Choose editor"));
+    await vi.waitFor(() =>
+      expect(menuItems().map((item) => item.textContent)).toContain("Default editor"),
+    );
+    await click(menuItems().find((item) => item.textContent === "Default editor")!);
+    // A failed open is not announced, so no timer outlives the test.
+    state.run.mockResolvedValueOnce(
+      AsyncResult.failure(Cause.fail(new Error("No default editor"))),
+    );
+    await click(primaryButton());
+    expect(state.run).toHaveBeenCalledExactlyOnceWith({
+      environmentId: selected,
+      input: { cwd: "/work/project", editor: "default-editor" },
+    });
+
+    state.remote = { mode: "remote-links", host: { kind: "ssh-alias", host: "sol" } };
+    state.clientEditors = ["vscode"];
+    await renderPicker(["default-editor", "vscode"]);
+    await click(byLabel("Choose editor"));
+    await vi.waitFor(() =>
+      expect(menuItems().map((item) => item.textContent)).not.toContain("Default editor"),
+    );
+  });
 });
 
 describe("open in editor announcement", () => {

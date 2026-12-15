@@ -1821,6 +1821,98 @@ it.effect.skipIf(windowsHost)(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect.skipIf(windowsHost)(
+  "preserves extra flags and quoted arguments in VISUAL and EDITOR",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const binDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-default-editor-" });
+      const spacedDir = path.join(binDir, "my editors");
+      yield* fs.makeDirectory(spacedDir, { recursive: true });
+      const homeBin = path.join(binDir, "home", "bin");
+      yield* fs.makeDirectory(homeBin, { recursive: true });
+      for (const file of [
+        path.join(binDir, "code"),
+        path.join(binDir, "xdg-terminal-exec"),
+        path.join(spacedDir, "nvim"),
+        path.join(homeBin, "nvim"),
+      ]) {
+        yield* fs.writeFileString(file, "#!/bin/sh\nexit 0\n");
+        yield* fs.chmod(file, 0o755);
+      }
+
+      const cases: ReadonlyArray<{
+        readonly env: Record<string, string>;
+        readonly expectedCommand: string;
+        readonly expectedArgs: ReadonlyArray<string>;
+      }> = [
+        {
+          env: { PATH: binDir, VISUAL: "code --wait", DISPLAY: ":42" },
+          expectedCommand: "code",
+          expectedArgs: ["--wait", "--goto", "/workspace/file.ts:3:2"],
+        },
+        {
+          env: {
+            PATH: binDir,
+            EDITOR: `"${path.join(spacedDir, "nvim")}" -u '/tmp/my init.lua' --cmd "set number"`,
+            DISPLAY: ":42",
+          },
+          expectedCommand: "xdg-terminal-exec",
+          expectedArgs: [
+            "--",
+            path.join(spacedDir, "nvim"),
+            "-u",
+            "/tmp/my init.lua",
+            "--cmd",
+            "set number",
+            "+call cursor(3, 2)",
+            "/workspace/file.ts",
+          ],
+        },
+        {
+          env: {
+            PATH: binDir,
+            HOME: path.join(binDir, "home"),
+            EDITOR: "~/bin/nvim --clean",
+            DISPLAY: ":42",
+          },
+          expectedCommand: "xdg-terminal-exec",
+          expectedArgs: [
+            "--",
+            path.join(homeBin, "nvim"),
+            "--clean",
+            "+call cursor(3, 2)",
+            "/workspace/file.ts",
+          ],
+        },
+      ];
+
+      for (const testCase of cases) {
+        let spawned: ChildProcess.StandardCommand | undefined;
+        yield* Effect.gen(function* () {
+          const launcher = yield* ExternalLauncher.ExternalLauncher;
+          assert.include(yield* launcher.resolveAvailableEditors(), "default-editor");
+          yield* launcher.launchEditor({ editor: "default-editor", cwd: "/workspace/file.ts:3:2" });
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              platform: "linux",
+              env: testCase.env,
+              onSpawn: (command) => {
+                spawned = command;
+              },
+            }),
+          ),
+        );
+        assert.ok(spawned);
+        assert.equal(spawned.command, testCase.expectedCommand);
+        assert.deepEqual(spawned.args, testCase.expectedArgs);
+        assert.equal(spawned.options.shell, false);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 for (const [name, platform, env] of [
   ["unset editor", "linux", { DISPLAY: ":42" }],
   ["missing executable", "linux", { EDITOR: "missing", DISPLAY: ":42" }],
@@ -1830,6 +1922,11 @@ for (const [name, platform, env] of [
   ["blank X11 display", "linux", { EDITOR: "code", DISPLAY: " \t " }],
   ["blank Wayland display", "linux", { EDITOR: "code", WAYLAND_DISPLAY: " \t " }],
   ["unsupported platform", "darwin", { EDITOR: "nvim", DISPLAY: ":42" }],
+  ["shell operator", "linux", { EDITOR: "code; id", DISPLAY: ":42" }],
+  ["command substitution", "linux", { EDITOR: "code $(id)", DISPLAY: ":42" }],
+  ["double-quoted command substitution", "linux", { EDITOR: 'code "$(id)"', DISPLAY: ":42" }],
+  ["variable expansion", "linux", { EDITOR: "code $HOME/init.lua", DISPLAY: ":42" }],
+  ["unterminated quote", "linux", { EDITOR: 'code "--wait', DISPLAY: ":42" }],
 ] satisfies Array<[string, NodeJS.Platform, Record<string, string>]>) {
   it.effect.skipIf(windowsHost)(`does not offer or launch the default editor with ${name}`, () =>
     Effect.gen(function* () {

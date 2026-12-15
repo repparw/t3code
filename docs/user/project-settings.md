@@ -305,10 +305,11 @@ local work, resolve it yourself before automatic pulls can resume.
 
 ## Default editor on Linux
 
-To use your environment host's editor, set `VISUAL` or `EDITOR` to an executable
-name or path before starting T3 Code, then choose **Default editor** in the Open
-menu. `VISUAL` takes precedence. Commands with extra arguments or shell expansion
-are not supported.
+To use your local machine's editor, set `VISUAL` or `EDITOR` before starting T3
+Code, then choose **Default editor** in the Open menu. `VISUAL` takes
+precedence. Extra arguments (such as `VISUAL="code --wait"` or
+`EDITOR="nvim -u /path/to/init.lua"`) and quoted paths are supported; shell
+expansion and shell operators are not.
 
 For terminal editors such as Neovim, install `xdg-terminal-exec` and configure
 its default terminal. For example, `EDITOR=nvim` opens Neovim in that terminal.
@@ -316,7 +317,7 @@ The host must have a graphical desktop session. Changing the editor environment
 variables requires restarting the server.
 
 Unrecognized editors launch through `xdg-terminal-exec` and require a configured
-default terminal. File links include line and column
-positions for editors supported by `open-editor`. The existing
-Open-menu preference remembers **Default editor**. This option launches on the
-environment host and is not available in SSH deep-link mode or on macOS and Windows.
+default terminal. File links include line and column positions for editors
+supported by `open-editor`. The existing Open-menu preference remembers
+**Default editor**. This option is only offered for threads on the local machine
+and is not available for remote environments or on macOS and Windows.

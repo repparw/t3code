@@ -462,6 +462,99 @@ function buildBrowserLaunch(
   };
 }
 
+const UNQUOTED_SHELL_METACHAR_PATTERN = /[;|&<>`$()]/;
+const DOUBLE_QUOTED_SHELL_EXPANSION_PATTERN = /[`$]/;
+const DEFAULT_EDITOR_CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+
+// Tokenize VISUAL/EDITOR without invoking a shell so common flag values like `code --wait`
+// or `nvim -u /path` work while shell operators and variable/command expansion fail closed.
+function parseDefaultEditorCommand(
+  raw: string,
+  home?: string,
+): Option.Option<{ readonly command: string; readonly args: ReadonlyArray<string> }> {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || DEFAULT_EDITOR_CONTROL_CHAR_PATTERN.test(trimmed)) {
+    return Option.none();
+  }
+
+  const tokens: Array<{ readonly value: string; readonly quoted: boolean }> = [];
+  let current = "";
+  let hasToken = false;
+  let tokenQuoted = false;
+  let quote: "'" | '"' | null = null;
+
+  for (let index = 0; index < trimmed.length; index += 1) {
+    const ch = trimmed[index]!;
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === "\\") {
+        const next = trimmed[index + 1];
+        if (next === undefined) return Option.none();
+        current += next;
+        index += 1;
+      } else if (DOUBLE_QUOTED_SHELL_EXPANSION_PATTERN.test(ch)) {
+        return Option.none();
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push({ value: current, quoted: tokenQuoted });
+        current = "";
+        hasToken = false;
+        tokenQuoted = false;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      tokenQuoted = true;
+      continue;
+    }
+    if (ch === "\\") {
+      const next = trimmed[index + 1];
+      if (next === undefined) return Option.none();
+      current += next;
+      hasToken = true;
+      index += 1;
+      continue;
+    }
+    if (UNQUOTED_SHELL_METACHAR_PATTERN.test(ch)) {
+      return Option.none();
+    }
+    current += ch;
+    hasToken = true;
+  }
+
+  if (quote !== null) {
+    return Option.none();
+  }
+  if (hasToken) {
+    tokens.push({ value: current, quoted: tokenQuoted });
+  }
+  const [first, ...rest] = tokens;
+  if (!first || first.value.length === 0) {
+    return Option.none();
+  }
+  const command = !first.quoted && home ? expandHomePath(first.value, home) : first.value;
+  return Option.some({
+    command,
+    args: rest.map((token) => token.value),
+  });
+}
+
 const resolveDefaultEditorLaunch = Effect.fn("externalLauncher.resolveDefaultEditorLaunch")(
   function* (
     target: string,
@@ -469,10 +562,13 @@ const resolveDefaultEditorLaunch = Effect.fn("externalLauncher.resolveDefaultEdi
     env: NodeJS.ProcessEnv,
     position?: LaunchEditorInput["position"],
   ) {
-    const command = env.VISUAL?.trim() || env.EDITOR?.trim();
-    if (platform !== "linux" || !command || !hasGraphicalLinuxSession(env)) {
+    const rawCommand = env.VISUAL?.trim() || env.EDITOR?.trim();
+    if (platform !== "linux" || !rawCommand || !hasGraphicalLinuxSession(env)) {
       return Option.none();
     }
+    const parsedCommand = parseDefaultEditorCommand(rawCommand, env.HOME);
+    if (Option.isNone(parsedCommand)) return Option.none();
+    const { command, args: baseArgs } = parsedCommand.value;
     if (!(yield* isCommandAvailable(command, { env }))) return Option.none();
 
     const editor = getEditor(command);
@@ -497,11 +593,12 @@ const resolveDefaultEditorLaunch = Effect.fn("externalLauncher.resolveDefaultEdi
     const column =
       position?.column ??
       Option.getOrUndefined(Option.flatMap(parsed, (value) => Option.map(value.column, Number)));
-    const args =
+    const targetArgs =
       line === undefined
         ? [filePath]
         : getEditorInfo([{ file: filePath, line, column: column ?? 1 }], { editor: command })
             .arguments;
+    const args = [...baseArgs, ...targetArgs];
     if (!isTerminalEditor) {
       return Option.some({ command, args });
     }
