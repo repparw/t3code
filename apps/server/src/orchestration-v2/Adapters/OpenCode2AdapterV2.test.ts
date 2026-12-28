@@ -518,9 +518,40 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  const freeLimit = {
+    type: "provider.free-limit",
+    message: "Free usage limit reached.",
+    status: 429,
+  };
   // OpenCode types an empty balance as provider.quota too, but answers it with
   // HTTP 402 and it never resets. Usage windows and budgets arrive as 429.
   it.effect.each([
+    {
+      name: "a free limit with a reset relative to event creation",
+      failureClass: "usage_limit",
+      error: { ...freeLimit, retryAfterMs: 21_486_000 },
+      resetAt: "1970-01-01T05:58:06.001Z",
+    },
+    {
+      name: "a free limit without a reset",
+      failureClass: "usage_limit",
+      error: freeLimit,
+    },
+    ...[0, -1, 1.5, "60000", Number.MAX_SAFE_INTEGER].map((retryAfterMs) => ({
+      name: `a free limit with invalid delay ${JSON.stringify(retryAfterMs)}`,
+      failureClass: "usage_limit" as const,
+      error: { ...freeLimit, retryAfterMs },
+    })),
+    {
+      name: "a free-limit billing failure (402)",
+      failureClass: "provider_error",
+      error: { ...freeLimit, status: 402, retryAfterMs: 60000 },
+    },
+    {
+      name: "a transient provider error with backoff",
+      failureClass: "provider_error",
+      error: { type: "provider.error", message: "Overloaded", status: 503, retryAfterMs: 60000 },
+    },
     {
       name: "an out-of-funds provider.quota (402)",
       failureClass: "provider_error",
@@ -560,11 +591,13 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       error: {
         type: "provider.rate-limit",
         message: "Rate limit exceeded: free-models-per-min.",
+        retryAfterMs: 60000,
         status: 429,
       },
     },
-  ] as const)("classifies $name as $failureClass", ({ error, failureClass }) =>
+  ] as const)("classifies $name as $failureClass", (testCase) =>
     Effect.gen(function* () {
+      const { error, failureClass } = testCase;
       const { runtime, thread } = yield* resumed([
         out("session.prompt", { sessionID: SESSION, text: "<any>" }),
         promptAccepted,
@@ -579,6 +612,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         code: error.type,
         message: error.message,
         retryable: null,
+        ...("resetAt" in testCase ? { resetAt: testCase.resetAt } : {}),
       });
     }).pipe(Effect.scoped),
   );

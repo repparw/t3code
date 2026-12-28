@@ -2126,17 +2126,27 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         case "session.execution.interrupted":
           return yield* endExecution(state, turn, { status: "interrupted" });
         case "session.execution.failed": {
-          const { type, message, status, response } = event.data.error;
+          const { error } = event.data;
+          const { type, message, status, response } = error;
+          const freeLimit = type === "provider.free-limit" && status !== 402;
+          const delay = freeLimit && "retryAfterMs" in error ? error.retryAfterMs : undefined;
+          const reset =
+            typeof delay === "number" && delay > 0
+              ? DateTime.make(event.created + delay)
+              : undefined;
           // OpenCode types an empty balance as provider.quota too, but it answers
           // that with HTTP 402 and it never resets. Usage windows and budgets are 429.
           const usageLimit =
-            (type === "provider.quota" && status !== 402) || type === "provider.rate-limit";
+            freeLimit ||
+            (type === "provider.quota" && status !== 402) ||
+            type === "provider.rate-limit";
           return yield* endExecution(state, turn, {
             status: "failed",
             failure: makeProviderFailure({
               message: readableProviderErrorMessage(message, status, response?.body),
               code: type,
               class: usageLimit ? "usage_limit" : "provider_error",
+              resetAt: reset?._tag === "Some" ? DateTime.formatIso(reset.value) : null,
             }),
           });
         }

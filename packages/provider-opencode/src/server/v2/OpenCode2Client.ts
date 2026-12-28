@@ -76,6 +76,26 @@ export class OpenCode2Client extends Context.Service<
 const SILENT_STREAM_TIMEOUT = "45 seconds";
 
 const decodeEvent = Schema.decodeUnknownResult(Schema.fromJsonString(OpenCodeEvent));
+// @opencode/schema 2.0.28 strips retryAfterMs from execution errors.
+const decodeRetryAfter = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({ data: Schema.Struct({ error: Schema.Struct({ retryAfterMs: Schema.Int }) }) }),
+  ),
+);
+
+function withRetryAfter(event: OpenCodeEvent, raw: string): OpenCodeEvent {
+  if (
+    event.type !== "session.execution.failed" ||
+    event.data.error.type !== "provider.free-limit"
+  ) {
+    return event;
+  }
+  const decoded = decodeRetryAfter(raw);
+  if (Option.isNone(decoded)) return event;
+  const error = { ...event.data.error, retryAfterMs: decoded.value.data.error.retryAfterMs };
+  return { ...event, data: { ...event.data, error } };
+}
+
 const decodeEnvelope = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -129,7 +149,9 @@ const readEvents = HttpClient.get("/api/event", {
       Stream.filterMapEffect((frame) => {
         const decoded = decodeEvent(frame.data);
         return Result.isSuccess(decoded)
-          ? Effect.succeed(Result.succeed<OpenCode2StreamEvent>(decoded.success))
+          ? Effect.succeed(
+              Result.succeed<OpenCode2StreamEvent>(withRetryAfter(decoded.success, frame.data)),
+            )
           : undecodable(frame.data);
       }),
     ),
