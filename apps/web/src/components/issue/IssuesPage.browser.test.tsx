@@ -101,6 +101,7 @@ vi.mock(import("~/state/issues"), async (original) => {
     },
     useIssueList: () => ({
       answers: useAtomValue(answers),
+      pageKeys: new Map(),
       readAnswers: () => state.registry.get(answers),
       isPending: false,
       awaitingFirstAnswer: false,
