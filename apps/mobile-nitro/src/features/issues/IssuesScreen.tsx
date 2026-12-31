@@ -349,15 +349,10 @@ export function IssuesScreen() {
       activeListKey.current = null;
     };
   }, [listKey]);
-  const held = useMemo(() => {
-    // Nitro starts over on a new first page instead of rereading the loaded depth.
-    // Pending and failed reads keep the previous answer for that environment.
-    const pages = new Map(pagesState.map);
-    for (const [environmentId, answer] of list.answers) {
-      if (pages.get(environmentId)?.answer !== answer) pages.delete(environmentId);
-    }
-    return holdIssuePages(list.answers, pages, listKey);
-  }, [list.answers, pagesState.map, listKey]);
+  const held = useMemo(
+    () => holdIssuePages(list.answers, pagesState.map, list.pageKeys),
+    [list.answers, pagesState.map, list.pageKeys],
+  );
   const continuable = [...held].filter(([, page]) => Object.keys(page.nextCursors).length > 0);
 
   const loadMore = (retry: boolean) => {

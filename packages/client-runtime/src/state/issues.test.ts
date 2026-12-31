@@ -20,6 +20,7 @@ import {
   mergeIssueListPage,
   type IssueListTarget,
 } from "./issues.ts";
+import { continueIssuePage, holdIssuePages } from "../issueList.ts";
 import { EnvironmentQueryStore } from "./queryPersistence.ts";
 
 function entry(overrides: Partial<IssueListEntry> & { key: string }): IssueListEntry {
@@ -133,6 +134,54 @@ describe("createMergedIssueListAtoms", () => {
     errors: [],
     nextCursors: {},
   };
+
+  it("resets only the refreshed environment when only page two changed", () => {
+    const a = EnvironmentId.make("a");
+    const b = EnvironmentId.make("b");
+    const head = { ...answer, nextCursors: { repo: "second" } };
+    const first = AsyncResult.success<IssueListResult, string>(head);
+    const query = () => Atom.make<AsyncResult.AsyncResult<IssueListResult, string>>(first);
+    const left = query();
+    const right = query();
+    const listings = createMergedIssueListAtoms({
+      list: ({ environmentId }) => (environmentId === a ? left : right),
+      refreshList: () => {},
+    });
+    const registry = AtomRegistry.make();
+    try {
+      const listing = listings.atom(
+        [a, b].map((environmentId) => ({ environmentId, input: { state: "open" } })),
+      );
+      registry.mount(listing);
+      const initial = registry.get(listing);
+      const pages = new Map(holdIssuePages(initial.answers, new Map(), initial.pageKeys));
+      for (const [id, page] of pages) {
+        pages.set(id, continueIssuePage(page, { ...answer, entries: [entry({ key: "old" })] }));
+      }
+      const held = () => {
+        const current = registry.get(listing);
+        return holdIssuePages(current.answers, pages, current.pageKeys);
+      };
+      registry.set(left, AsyncResult.waiting(first));
+      registry.set(right, AsyncResult.waiting(first));
+      expect(held().get(a)?.entries).toHaveLength(1);
+      registry.set(left, AsyncResult.success(head));
+      expect(held().get(a)?.nextCursors).toEqual(head.nextCursors);
+      expect(held().get(b)).toBe(pages.get(b));
+      registry.set(
+        right,
+        AsyncResult.failure(Cause.fail("offline"), { previousSuccess: Option.some(first) }),
+      );
+      expect(held().get(b)).toBe(pages.get(b));
+      const updated = continueIssuePage(held().get(a)!, {
+        ...answer,
+        entries: [entry({ key: "new" })],
+      });
+      expect(updated.entries.map((row) => row.key)).toEqual(["new"]);
+    } finally {
+      registry.dispose();
+    }
+  });
 
   it("refreshes the open listings of the environment written to", () => {
     const reads = new Map<string, number>();
