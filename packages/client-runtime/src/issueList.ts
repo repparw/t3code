@@ -13,7 +13,7 @@ import type { SourceControlProviderKind } from "@t3tools/contracts/sourceControl
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { foldSearchText } from "@t3tools/shared/path";
 import { pullRequestFilterProjects } from "./pullRequestProjectFilter.ts";
-import { mergeIssueListPage } from "./state/issues.ts";
+import { type IssueListAnswer, mergeIssueListPage } from "./state/issues.ts";
 import { sourceControlClients } from "./sourceControlClients.ts";
 import type { EnvironmentProject } from "./state/shell.ts";
 
@@ -26,6 +26,8 @@ export interface HeldIssuePage {
   /** Which listing (its filters) the pages belong to; another listing starts over. */
   readonly list: string;
   readonly answer: IssueListResult;
+  /** Keep the original pages and cursors in case the peer serving this scope disconnects. */
+  readonly unfiltered?: HeldIssuePage;
   readonly entries: ReadonlyArray<IssueListEntry>;
   readonly errors: ReadonlyArray<IssueListProjectError>;
   /** What continuations reported, each beside the cursors it was asked to carry on. */
@@ -68,38 +70,104 @@ function freshIssuePage(answer: IssueListResult, list: string): HeldIssuePage {
 
 type IssueListKeys = string | ReadonlyMap<EnvironmentId, string>;
 
+const issueScopeKey = ({ host, scope }: Pick<IssueScopeRef, "host" | "scope">) =>
+  `${host} ${scope}`.toLowerCase();
+
+function filterStalePages(
+  pages: Map<EnvironmentId, HeldIssuePage>,
+  stale: ReadonlySet<EnvironmentId>,
+  hiddenProjects?: ReadonlySet<string>,
+) {
+  const listed = new Set<string>();
+  const answered = new Set<string>();
+  // A cursor starts with its host. Only involvement filters narrow a list to a viewer.
+  const key = (answer: IssueListResult, cursor: string) => {
+    const host = cursor.slice(0, cursor.indexOf(" "));
+    return `${answer.viewers[host] ?? ""}\n${cursor}`;
+  };
+
+  for (const [id, { answer, entries }] of pages) {
+    if (stale.has(id) || "saved" in answer) continue;
+    const hidden = (projectId: ProjectId) =>
+      hiddenProjects?.has(issueProjectChoiceKey(id, projectId));
+    for (const entry of entries) {
+      if (!hidden(entry.projectId)) listed.add(entry.url);
+    }
+    const narrowed = Object.keys(answer.viewers).length > 0;
+    const record = (scope: IssueScopeRef) => {
+      // Standalone team keys like ENG can name different workspaces on the same host.
+      if (hidden(scope.projectId) || !scope.host || !sourceControlClients.find(scope.tracker))
+        return;
+      if (narrowed && !answer.viewers[scope.host]) return;
+      answered.add(key(answer, issueScopeKey(scope)));
+    };
+    for (const scope of answer.scopes ?? []) {
+      const unread = answer.errors.some(
+        (error) =>
+          error.projectId === scope.projectId &&
+          (error.scope === undefined || error.scope === scope.scope),
+      );
+      if (!unread) record(scope);
+    }
+    // Older servers may omit scopes or report only the project that failed.
+    if (!answer.scopes || answer.errors.length > 0) answer.entries.forEach(record);
+  }
+  for (const id of stale) {
+    const page = pages.get(id)!;
+    const covered = (cursor: string) => answered.has(key(page.answer, cursor));
+    pages.set(id, {
+      ...page,
+      unfiltered: page,
+      entries: page.entries.filter((row) => !listed.has(row.url) && !covered(issueScopeKey(row))),
+      nextCursors: Object.fromEntries(
+        Object.entries(page.nextCursors).filter(([cursor]) => !covered(cursor)),
+      ),
+    });
+  }
+}
+
 /**
  * Continuations are laid over the first page they continue. A new first page of the same list
  * (`list` names its filters) keeps showing the pages held, marked `rereading`, until
  * `rereadIssuePage` has read as deep again under it; another list starts over.
  */
 export function holdIssuePages(
-  answers: ReadonlyArray<readonly [EnvironmentId, IssueListResult]>,
+  answers: ReadonlyArray<IssueListAnswer>,
   pages: ReadonlyMap<EnvironmentId, HeldIssuePage>,
   keys: IssueListKeys = "",
+  hiddenProjects?: ReadonlySet<string>,
 ): ReadonlyMap<EnvironmentId, HeldIssuePage> {
   const next = new Map<EnvironmentId, HeldIssuePage>();
-  for (const [environmentId, answer] of answers) {
+  const retained = new Set<EnvironmentId>();
+  const saved = new Set<EnvironmentId>();
+  for (const [environmentId, answer, fallback] of answers) {
     const list = typeof keys === "string" ? keys : (keys.get(environmentId) ?? "");
-    const previous = pages.get(environmentId);
-    next.set(
-      environmentId,
+    const held = pages.get(environmentId);
+    const previous = held?.unfiltered ?? held;
+    const page =
       previous?.list !== list
         ? freshIssuePage(answer, list)
         : previous.answer === answer
           ? previous
           : Object.keys(previous.depth).length > 0
             ? { ...previous, rereading: answer }
-            : freshIssuePage(answer, list),
-    );
+            : freshIssuePage(answer, list);
+    if ("saved" in page.answer) saved.add(environmentId);
+    else if (fallback) retained.add(environmentId);
+    next.set(environmentId, page);
   }
+  // The last live answer still takes precedence over disk after a failure or disconnect.
+  if (retained.size > 0 && retained.size + saved.size < next.size) {
+    filterStalePages(next, retained, hiddenProjects);
+  }
+  if (saved.size > 0 && saved.size < next.size) filterStalePages(next, saved, hiddenProjects);
   return next;
 }
 
 /** Applies settled continuations against the first pages available at the time of the write. */
 export function applyIssueContinuations(
   pages: ReadonlyMap<EnvironmentId, HeldIssuePage>,
-  answers: ReadonlyArray<readonly [EnvironmentId, IssueListResult]>,
+  answers: ReadonlyArray<IssueListAnswer>,
   keys: IssueListKeys,
   continuations: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
@@ -116,10 +184,10 @@ export function applyIssueContinuations(
       current?.list === page.list &&
       current.answer === page.answer &&
       current.rereading === null &&
-      current.nextCursors === page.nextCursors
+      (current.unfiltered ?? current).nextCursors === (page.unfiltered ?? page).nextCursors
     ) {
       updated ??= new Map(pages);
-      updated.set(environmentId, continueIssuePage(current, result, cursors));
+      updated.set(environmentId, continueIssuePage(current, result, cursors ?? page.nextCursors));
     } else if (
       current?.list === page.list &&
       current.answer !== page.answer &&
@@ -196,10 +264,11 @@ export function issueMoreFailureForHost(page: HeldIssuePage, host: string): stri
  * reported for any of them is replaced, so a retry that works takes its error away.
  */
 export function continueIssuePage(
-  page: HeldIssuePage,
+  held: HeldIssuePage,
   next: IssueListResult | { readonly failure: string },
-  asked: IssueListCursors = page.nextCursors,
+  asked: IssueListCursors = held.nextCursors,
 ): HeldIssuePage {
+  const page = held.unfiltered ?? held;
   if ("failure" in next) {
     const failed = Object.fromEntries(Object.keys(asked).map((key) => [key, next.failure]));
     const moreFailures = { ...page.moreFailures, ...failed };
@@ -238,9 +307,6 @@ export function issueOrder(sort: IssueListSort) {
   return (left: IssueListEntry, right: IssueListEntry) => date(right) - date(left);
 }
 
-const issueScopeKey = ({ host, scope }: Pick<IssueScopeRef, "host" | "scope">) =>
-  `${host} ${scope}`.toLowerCase();
-
 export function groupIssues(
   held: ReadonlyMap<EnvironmentId, HeldIssuePage>,
   query: string,
@@ -257,12 +323,6 @@ export function groupIssues(
     }
   >();
   const listed = new Set<string>();
-  // A saved list can be weeks old, so it adds nothing to a scope that another environment answered.
-  const answered = new Set(
-    [...held.values()].flatMap(({ answer }) =>
-      "saved" in answer ? [] : (answer.scopes ?? answer.entries).map(issueScopeKey),
-    ),
-  );
   const reported = new Map<string, EnvironmentId>();
   const needle = foldSearchText(query);
   for (const [environmentId, page] of held) {
@@ -277,7 +337,7 @@ export function groupIssues(
     for (const entry of page.entries) {
       const key = issueTrackerKey(entry);
       const group = byTracker.get(key);
-      if (!group || ("saved" in page.answer && answered.has(issueScopeKey(entry)))) continue;
+      if (!group) continue;
       // A tracker that cannot search is narrowed here instead.
       if (
         needle.length > 0 &&
@@ -327,7 +387,11 @@ export function issueFilterScopes(
   // A repository's scope is the same scope on every server. A bound tracker's scope is not: two
   // accounts, or two servers, may both have an ENG team, so those are deduplicated per server only.
   const fromRepository = new Set<IssueScopeRef>();
-  for (const [environmentId, page] of held) {
+  // A repository's first environment supplies its filter options. Prefer one that answered.
+  const ordered = [...held].sort(
+    ([, a], [, b]) => Number(a.unfiltered !== undefined) - Number(b.unfiltered !== undefined),
+  );
+  for (const [environmentId, page] of ordered) {
     // Offering a saved scope would ask its tracker before the list has answered.
     if ("saved" in page.answer) continue;
     for (const project of projects) {

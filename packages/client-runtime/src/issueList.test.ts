@@ -14,6 +14,7 @@ import {
   holdIssuePages,
   issueCursorsForHost,
   issueFilterScopes,
+  issueProjectChoiceKey,
   rereadIssuePage,
 } from "./issueList.ts";
 
@@ -273,7 +274,7 @@ describe("groupIssues", () => {
     expect(group!.rows.map((row) => row.displayKey)).toEqual(["#1", "#2"]);
   });
 
-  it("takes from a saved list only what no other environment has answered", () => {
+  it("uses saved and failed lists only for scopes no other environment answered", () => {
     const own = { scope: "acme/own", url: "https://github.com/acme/own/issues/5" };
     const saved = {
       ...answer({
@@ -292,13 +293,127 @@ describe("groupIssues", () => {
       entries: [entry({ key: "1" })],
       scopes: [{ projectId, tracker, host, scope }],
     });
+    const peer = "env-2" as EnvironmentId;
     const answers = [
       [environmentId, saved],
-      ["env-2" as EnvironmentId, fresh],
+      [peer, fresh],
     ] as const;
     const held = holdIssuePages(answers, new Map());
     const [group] = groupIssues(held, "", []);
     expect(group!.rows.map((row) => row.title)).toEqual(["Issue 5", "Issue 1"]);
     expect(issueFilterScopes(held, []).map((offered) => offered.input.scope)).toEqual([scope]);
+
+    const previous = answer({ trackers: [github], entries: saved.entries });
+    const afterFailure = (other: IssueListResult) => {
+      const pages = holdIssuePages(
+        [
+          [environmentId, previous, true],
+          [peer, other],
+        ],
+        new Map(),
+      );
+      return groupIssues(pages, "", [])[0]!.rows.map((row) => row.title);
+    };
+    expect(afterFailure(fresh)).toEqual(["Issue 5", "Issue 1"]);
+    const empty = { ...fresh, entries: [] };
+    expect(afterFailure(empty)).toEqual(["Issue 5"]);
+    let pages = held;
+    for (const refreshFailed of [false, true]) {
+      pages = holdIssuePages(
+        [
+          [environmentId, saved],
+          [peer, empty, refreshFailed],
+        ],
+        pages,
+      );
+      expect(groupIssues(pages, "", [])[0]!.rows.map((row) => row.title)).toEqual(["Issue 5"]);
+    }
+    const error = { projectId, projectTitle: "api", message: "offline" };
+    expect(afterFailure({ ...empty, errors: [error] })).toEqual([
+      "Old title",
+      "Closed since",
+      "Issue 5",
+    ]);
+
+    const cursors = { "github.com acme/api": "api", "github.com acme/own": "own" };
+    const fork = holdIssuePages(
+      [
+        [environmentId, { ...previous, nextCursors: cursors }, true],
+        [
+          peer,
+          {
+            ...empty,
+            scopes: [...fresh.scopes!, { projectId, tracker, host, scope: own.scope }],
+            errors: [{ ...error, scope: own.scope }],
+          },
+        ],
+      ],
+      new Map(),
+    );
+    expect(groupIssues(fork, "", [])[0]!.rows.map((row) => row.title)).toEqual(["Issue 5"]);
+    expect(fork.get(environmentId)!.nextCursors).toEqual({ "github.com acme/own": "own" });
+  });
+
+  it("ignores a hidden project when deciding which rows and cursors to keep", () => {
+    const peer = "env-2" as EnvironmentId;
+    const row = entry({ key: "1" });
+    const nextCursors = { "github.com acme/api": "next" };
+    const page = answer({ trackers: [github], entries: [row], scopes: [row] });
+    const held = holdIssuePages(
+      [
+        [environmentId, { ...page, nextCursors }, true],
+        [peer, page],
+      ],
+      new Map(),
+      "",
+      new Set([issueProjectChoiceKey(peer, api)]),
+    );
+    expect(held.get(environmentId)).toMatchObject({ entries: [row], nextCursors });
+  });
+
+  it("only replaces an assigned list and its cursor for the same viewer", () => {
+    const row = entry({ key: "1" });
+    const nextCursors = { "github.com acme/api": "next" };
+    const assigned = (login: string) =>
+      answer({ trackers: [github], scopes: [row], viewers: { "github.com": login } });
+    const previous = { ...assigned("alice"), entries: [row], nextCursors };
+    const held = (login: string) =>
+      holdIssuePages(
+        [
+          [environmentId, previous, true],
+          ["env-2" as EnvironmentId, assigned(login)],
+        ],
+        new Map(),
+      ).get(environmentId)!;
+    expect(held("bob")).toMatchObject({ entries: [row], nextCursors });
+    expect(held("alice")).toMatchObject({ entries: [], nextCursors: {} });
+  });
+
+  it("keeps a failed workspace's Linear team when another workspace uses the same key", () => {
+    const linear = { ...github, tracker: "linear" as IssueTrackerKind, host: "linear.app" };
+    const team = { tracker: linear.tracker, host: linear.host, scope: "ENG", projectId: api };
+    const row = entry({ ...team, key: "ENG-1", url: "https://linear.app/acme/issue/ENG-1" });
+    const empty = answer({ trackers: [linear], scopes: [team] });
+    const held = holdIssuePages(
+      [
+        [environmentId, { ...empty, entries: [row] }, true],
+        ["env-2" as EnvironmentId, empty],
+      ],
+      new Map(),
+    );
+    expect(groupIssues(held, "", [])[0]!.rows.map((issue) => issue.url)).toEqual([row.url]);
+
+    const saved = { ...empty, entries: [row], saved: true };
+    const updated = { ...row, title: "Updated title" };
+    const sameIssue = holdIssuePages(
+      [
+        [environmentId, saved],
+        ["env-2" as EnvironmentId, { ...empty, entries: [updated] }],
+      ],
+      new Map(),
+    );
+    expect(groupIssues(sameIssue, "", [])[0]!.rows.map((issue) => issue.title)).toEqual([
+      updated.title,
+    ]);
   });
 });

@@ -509,6 +509,49 @@ describe("IssueService", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect(
+    "reports a shared quota pause as one failed refresh without hiding partial results",
+    () =>
+      Effect.gen(function* () {
+        let paused = true;
+        let apiRetryAt = 1798587166000;
+        const service = yield* makeService({
+          projects: ["web", "api"].map((id) => project({ id, repository: `acme/${id}` })),
+          trackers: [
+            fakeTracker({
+              listIssues: ({ scope }) =>
+                paused || scope === "acme/api"
+                  ? Effect.fail(
+                      new IssueTrackerError({
+                        tracker: GITHUB,
+                        operation: "listIssues",
+                        reason: "rate-limited",
+                        detail: "GitHub API rate limit exceeded.",
+                        retryAt: scope === "acme/api" ? apiRetryAt : 1798587166000,
+                      }),
+                    )
+                  : Effect.succeed({ items: [issue("1")], nextCursor: null }),
+            }),
+          ],
+        });
+        expect(yield* Effect.flip(service.list({ state: "open" }))).toMatchObject({
+          _tag: "IssueOperationError",
+          reason: "rate-limited",
+          retryAt: 1798587166000,
+          detail: expect.stringContaining("2026-12-29T23:32:46.000Z"),
+        });
+        apiRetryAt += 8;
+        expect(yield* Effect.flip(service.list({ state: "open" }))).toMatchObject({
+          reason: "rate-limited",
+          retryAt: apiRetryAt,
+        });
+        paused = false;
+        const partial = yield* service.list({ state: "open" });
+        expect(partial.entries).toHaveLength(1);
+        expect(partial.errors.map((error) => error.projectId)).toEqual(["api"]);
+      }),
+  );
+
   it.effect("deduplicates and pages repositories despite partial failures", () =>
     Effect.gen(function* () {
       const listed: string[] = [];
