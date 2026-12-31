@@ -160,6 +160,25 @@ export function holdIssuePages(
   if (retained.size > 0 && retained.size + saved.size < next.size) {
     filterStalePages(next, retained, hiddenProjects);
   }
+  if (retained.size > 1) {
+    const latest = new Map<string, IssueListEntry>();
+    for (const id of retained) {
+      for (const row of next.get(id)!.entries) {
+        if (hiddenProjects?.has(issueProjectChoiceKey(id, row.projectId))) continue;
+        const previous = latest.get(row.url);
+        if (!previous || Date.parse(row.updatedAt) > Date.parse(previous.updatedAt)) {
+          latest.set(row.url, row);
+        }
+      }
+    }
+    for (const id of retained) {
+      const page = next.get(id)!;
+      const entries = page.entries.filter((row) => latest.get(row.url) === row);
+      if (entries.length !== page.entries.length) {
+        next.set(id, { ...page, unfiltered: page.unfiltered ?? page, entries });
+      }
+    }
+  }
   if (saved.size > 0 && saved.size < next.size) filterStalePages(next, saved, hiddenProjects);
   return next;
 }

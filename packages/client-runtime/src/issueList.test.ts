@@ -274,6 +274,30 @@ describe("groupIssues", () => {
     expect(group!.rows.map((row) => row.displayKey)).toEqual(["#1", "#2"]);
   });
 
+  it("keeps the latest copy of a retained issue until a live answer replaces it", () => {
+    const peer = "env-2" as EnvironmentId;
+    const old = entry({ key: "42", title: "Old", updatedAt: "2026-12-10T00:00:00.000Z" });
+    const newer = { ...old, title: "New", updatedAt: "2026-12-28T00:00:00.000Z" };
+    const first = answer({ trackers: [github], entries: [old] });
+    const nextCursors = { "github.com acme/api": "next" };
+    const second = { ...first, entries: [newer], nextCursors };
+    const answers = (offline: boolean, failed: boolean) =>
+      [
+        [environmentId, first, offline],
+        [peer, second, failed],
+      ] as const;
+    const live = holdIssuePages(answers(true, false), new Map());
+    const retained = holdIssuePages(answers(true, true), live);
+    const restored = holdIssuePages(answers(false, true), retained);
+    for (const pages of [live, retained]) {
+      expect(groupIssues(pages, "", [])[0]!.rows).toMatchObject([
+        { title: "New", environmentId: peer },
+      ]);
+      expect(pages.get(peer)!.nextCursors).toEqual(nextCursors);
+    }
+    expect(groupIssues(restored, "", [])[0]!.rows).toMatchObject([{ title: "Old", environmentId }]);
+  });
+
   it("uses saved and failed lists only for scopes no other environment answered", () => {
     const own = { scope: "acme/own", url: "https://github.com/acme/own/issues/5" };
     const saved = {
