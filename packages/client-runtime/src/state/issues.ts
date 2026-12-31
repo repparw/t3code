@@ -511,6 +511,17 @@ export function createIssueEnvironmentAtoms<R, E>(
       environmentId,
       input: input.labels === undefined ? input : { ...input, labels: [...input.labels].sort() },
     });
+  // Each command owns its single-flight scheduler. A new pagination generation must not
+  // join an older request even if the first page returns the same cursor.
+  const createListPage = () =>
+    createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:issues:list-page",
+      tag: WS_METHODS.issuesList,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input]),
+      },
+    });
   return {
     /** The threads an issue is linked to, reread when the server signals a link changed. */
     linkedThreads: createEnvironmentRpcQueryAtomFamily(runtime, {
@@ -529,19 +540,8 @@ export function createIssueEnvironmentAtoms<R, E>(
       if (mode === "manual") owe(registry, atom);
       registry.refresh(atom);
     },
-    /**
-     * A continuation of the listing, run as a command rather than read as a query: a page is
-     * asked for once and laid over the rows held, and a refresh of the first page forgets it.
-     */
-    listPage: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:issues:list-page",
-      tag: WS_METHODS.issuesList,
-      scheduler: commandScheduler,
-      concurrency: {
-        mode: "singleFlight",
-        key: ({ environmentId, input }) => JSON.stringify([environmentId, input]),
-      },
-    }),
+    listPage: createListPage(),
+    createListPage,
     summary,
     detail,
     linked: (

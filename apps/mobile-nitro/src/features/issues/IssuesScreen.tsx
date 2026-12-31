@@ -285,6 +285,10 @@ const label = <Value extends string>(
   value: Value,
 ) => options.find((option) => option.value === value)?.label ?? value;
 
+function startIssuePages(map: ReadonlyMap<EnvironmentId, HeldIssuePage> = new Map()) {
+  return { listPage: issues.createListPage(), map, loadingMore: false };
+}
+
 export function IssuesScreen() {
   const theme = useTheme();
   const m = useMessages();
@@ -326,21 +330,13 @@ export function IssuesScreen() {
   // The pull-to-refresh spinner follows the reads it started, on the list it started on.
   if (pulledKey !== null && (pulledKey !== listKey || !list.isPending)) setPulledKey(null);
 
-  const [pagesState, setPagesState] = useState<{
-    readonly generation: number;
-    readonly map: ReadonlyMap<EnvironmentId, HeldIssuePage>;
-    readonly loadingMore: boolean;
-  }>({ generation: 0, map: new Map(), loadingMore: false });
+  const [pagesState, setPagesState] = useState(() => startIssuePages());
   // The label and assignee filters change on their picker screen; pages past the head go with them.
   const filtersKey = JSON.stringify([labels, assignee?.login ?? null]);
   const [pagesScope, setPagesScope] = useState({ filtersKey, listKey });
   if (pagesScope.filtersKey !== filtersKey || pagesScope.listKey !== listKey) {
     setPagesScope({ filtersKey, listKey });
-    setPagesState((current) => ({
-      generation: current.generation + 1,
-      map: new Map(),
-      loadingMore: false,
-    }));
+    setPagesState(startIssuePages());
   }
   const activeListKey = useRef<string | null>(null);
   useLayoutEffect(() => {
@@ -360,15 +356,15 @@ export function IssuesScreen() {
     // A failed page waits for Try again rather than re-firing on every Load more.
     if (!retry && [...held.values()].some((page) => page.moreFailure)) return;
     const requestListKey = listKey;
-    const requestGeneration = pagesState.generation;
+    const { listPage } = pagesState;
     setPagesState((current) =>
-      current.generation === requestGeneration ? { ...current, loadingMore: true } : current,
+      current.listPage === listPage ? { ...current, loadingMore: true } : current,
     );
     void Promise.all(
       continuable.map(async ([environmentId, page]) => {
         const result = await runAtomCommand(
           appAtomRegistry,
-          issues.listPage,
+          listPage,
           { environmentId, input: { ...input, cursors: page.nextCursors } },
           { reportFailure: false },
         );
@@ -386,9 +382,9 @@ export function IssuesScreen() {
     ).then((loaded) => {
       if (activeListKey.current !== requestListKey) return;
       setPagesState((current) =>
-        current.generation === requestGeneration
+        current.listPage === listPage
           ? {
-              generation: current.generation,
+              listPage,
               map: new Map([...held, ...loaded]),
               loadingMore: false,
             }
@@ -424,12 +420,7 @@ export function IssuesScreen() {
     [environments, held, list, m, project, query, returning, scopedProjects, sort],
   );
 
-  const resetPages = () =>
-    setPagesState((current) => ({
-      generation: current.generation + 1,
-      map: new Map(),
-      loadingMore: false,
-    }));
+  const resetPages = () => setPagesState(startIssuePages());
   const filterScopes = issueFilterScopes(held, scopedProjects);
   const projectChoices = issueProjectChoices(projects, {
     environmentLabels: new Map(
@@ -652,11 +643,7 @@ export function IssuesScreen() {
   const refresh = () => {
     if (pulledKey !== null || targets.length === 0) return;
     setPulledKey(listKey);
-    setPagesState((current) => ({
-      generation: current.generation + 1,
-      map: current.map,
-      loadingMore: false,
-    }));
+    setPagesState((current) => startIssuePages(current.map));
     mergedIssueLists.refresh(appAtomRegistry, targets, "manual");
   };
 
