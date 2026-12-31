@@ -26,6 +26,7 @@ export interface HeldIssuePage {
   /** Which listing (its filters) the pages belong to; another listing starts over. */
   readonly list: string;
   readonly answer: IssueListResult;
+  readonly retained?: boolean;
   /** Keep the original pages and cursors in case the peer serving this scope disconnects. */
   readonly unfiltered?: HeldIssuePage;
   readonly entries: ReadonlyArray<IssueListEntry>;
@@ -154,30 +155,15 @@ export function holdIssuePages(
             : freshIssuePage(answer, list);
     if ("saved" in page.answer) saved.add(environmentId);
     else if (fallback) retained.add(environmentId);
-    next.set(environmentId, page);
+    const isRetained = retained.has(environmentId);
+    next.set(
+      environmentId,
+      (page.retained ?? false) === isRetained ? page : { ...page, retained: isRetained },
+    );
   }
   // The last live answer still takes precedence over disk after a failure or disconnect.
   if (retained.size > 0 && retained.size + saved.size < next.size) {
     filterStalePages(next, retained, hiddenProjects);
-  }
-  if (retained.size > 1) {
-    const latest = new Map<string, IssueListEntry>();
-    for (const id of retained) {
-      for (const row of next.get(id)!.entries) {
-        if (hiddenProjects?.has(issueProjectChoiceKey(id, row.projectId))) continue;
-        const previous = latest.get(row.url);
-        if (!previous || Date.parse(row.updatedAt) > Date.parse(previous.updatedAt)) {
-          latest.set(row.url, row);
-        }
-      }
-    }
-    for (const id of retained) {
-      const page = next.get(id)!;
-      const entries = page.entries.filter((row) => latest.get(row.url) === row);
-      if (entries.length !== page.entries.length) {
-        next.set(id, { ...page, unfiltered: page.unfiltered ?? page, entries });
-      }
-    }
   }
   if (saved.size > 0 && saved.size < next.size) filterStalePages(next, saved, hiddenProjects);
   return next;
@@ -298,6 +284,7 @@ export function continueIssuePage(
   return {
     list: page.list,
     answer: page.answer,
+    retained: page.retained ?? false,
     entries: mergeIssueListPage(page.entries, next.entries),
     errors: [...page.answer.errors, ...moreErrors.flatMap((more) => more.errors)],
     moreErrors,
@@ -341,7 +328,7 @@ export function groupIssues(
       more: EnvironmentId[];
     }
   >();
-  const listed = new Set<string>();
+  const listed = new Map<string, EnvironmentIssueEntry>();
   const reported = new Map<string, EnvironmentId>();
   const needle = foldSearchText(query);
   for (const [environmentId, page] of held) {
@@ -365,10 +352,15 @@ export function groupIssues(
         !foldSearchText(entry.displayKey).includes(needle)
       )
         continue;
-      // Environments holding the same repository answer the same issue; the first one keeps it.
-      if (listed.has(entry.url)) continue;
-      listed.add(entry.url);
-      group.rows.push({ ...entry, environmentId });
+      const previous = listed.get(entry.url);
+      if (
+        !previous ||
+        (page.retained &&
+          held.get(previous.environmentId)?.retained &&
+          Date.parse(entry.updatedAt) > Date.parse(previous.updatedAt))
+      ) {
+        listed.set(entry.url, { ...entry, environmentId });
+      }
     }
     for (const error of page.errors) {
       const project = projects.find(
@@ -390,6 +382,7 @@ export function groupIssues(
       group.errors.push({ ...error, environmentId });
     }
   }
+  for (const row of listed.values()) byTracker.get(issueTrackerKey(row))!.rows.push(row);
   for (const group of byTracker.values()) group.rows.sort(issueOrder(sort));
   return [...byTracker.values()].sort((a, b) =>
     issueTrackerKey(a.tracker).localeCompare(issueTrackerKey(b.tracker)),

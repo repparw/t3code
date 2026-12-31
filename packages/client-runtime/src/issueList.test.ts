@@ -221,6 +221,24 @@ describe("issueFilterScopes", () => {
     scope: "ENG",
   });
 
+  it("infers both peers' filter scopes when their retained rows share a URL", () => {
+    const peer = "env-2" as EnvironmentId;
+    const older = answer({ trackers: [tracker({})], entries: [linearRow] });
+    const newer = { ...linearRow, updatedAt: "2026-12-28T00:00:00.000Z" };
+    const held = holdIssuePages(
+      [
+        [environmentId, older, true],
+        [peer, { ...older, entries: [newer] }, true],
+      ],
+      new Map(),
+    );
+    expect(groupIssues(held, "", [])[0]!.rows).toMatchObject([{ environmentId: peer }]);
+    expect(issueFilterScopes(held, []).map((scope) => scope.environmentId)).toEqual([
+      environmentId,
+      peer,
+    ]);
+  });
+
   it("offers a bound standalone tracker's scope, named by the rows it listed", () => {
     const held = new Map([
       [
