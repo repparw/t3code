@@ -1746,6 +1746,12 @@ export const make = Effect.gen(function* () {
       );
   };
 
+  const mergeBases = yield* Cache.make({
+    capacity: 128,
+    lookup: (_key: string) => Effect.succeed(""),
+  });
+  const fullSha = (sha: string) => sha.length === 40 || sha.length === 64;
+
   const diffRevisions = Effect.fn("GitHubPullRequestApi.diffRevisions")(function* (
     input: DiffInput,
     operation: "getPullRequestDiff" | "getPullRequestDiffFileContents",
@@ -1775,7 +1781,8 @@ export const make = Effect.gen(function* () {
     const rootCommitNewFile = input.commit !== undefined && onlyNew && baseRef === "";
     if (
       headRef === undefined ||
-      (!rootCommitNewFile && (baseRef === undefined || !isCommitSha(baseRef))) ||
+      baseRef === undefined ||
+      (!rootCommitNewFile && !isCommitSha(baseRef)) ||
       !isCommitSha(headRef)
     ) {
       return yield* new GitHubDiffRevisionsUnavailableError({
@@ -1784,31 +1791,47 @@ export const make = Effect.gen(function* () {
         ...(input.commit === undefined ? {} : { commit: input.commit }),
       });
     }
+    if (input.commit !== undefined || onlyNew) {
+      return { oldRef: baseRef, headRef };
+    }
+
+    // Only reuse immutable comparisons under the credential that made them. An unpinned
+    // app request can be retried with a personal token.
+    const host = normalizeHost(input.host);
+    const pinned = yield* GitHubRequestPolicy.PinnedGitHubCredential;
+    const scoped = yield* GitHubRequestPolicy.GitHubCredentialRepository;
+    const fingerprint = pinned
+      ? pinned.credentialFingerprint
+      : scoped?.host === host && scoped.held?.source !== "app"
+        ? scoped.held?.fingerprint
+        : undefined;
+    const path = `repos/${owner}/${name}/compare/${baseRef}...${headRef}?per_page=1&page=2`;
+    const key =
+      fingerprint && fullSha(baseRef) && fullSha(headRef)
+        ? `${fingerprint}\0${host}\0${path}`
+        : undefined;
+    if (key) {
+      const cached = yield* Cache.getOption(mergeBases, key);
+      if (Option.isSome(cached)) return { oldRef: cached.value, headRef };
+    }
+
     // Page 2 of a compare leaves out the file list. Content reads can fall back to the base
     // tip, but comparing modes there could attribute someone else's chmod to this PR.
-    const fallback = operation === "getPullRequestDiff" ? "" : (baseRef ?? "");
-    const oldRef =
-      input.commit === undefined && !onlyNew
-        ? yield* api
-            .rest({
-              host: input.host,
-              operation,
-              path: `repos/${owner}/${name}/compare/${baseRef}...${headRef}?per_page=1&page=2`,
-              timeout: DIFF_TIMEOUT,
-            })
-            .pipe(
-              Effect.map((response) =>
-                decodeMergeBase(response.body).pipe(
-                  Option.map((compare) => compare.merge_base_commit.sha),
-                  Option.filter(isCommitSha),
-                  Option.getOrElse(() => fallback),
-                ),
-              ),
-              Effect.orElseSucceed(() => fallback),
-            )
-        : (baseRef ?? "");
-
-    return { oldRef, headRef };
+    const mergeBase = yield* api
+      .rest({ host: input.host, operation, path, timeout: DIFF_TIMEOUT })
+      .pipe(
+        Effect.map(({ body }) =>
+          decodeMergeBase(body).pipe(
+            Option.map((compare) => compare.merge_base_commit.sha),
+            Option.filter(isCommitSha),
+            Option.getOrUndefined,
+          ),
+        ),
+        Effect.orElseSucceed(() => undefined),
+      );
+    if (key && mergeBase && fullSha(mergeBase)) yield* Cache.set(mergeBases, key, mergeBase);
+    const fallback = operation === "getPullRequestDiff" ? "" : baseRef;
+    return { oldRef: mergeBase ?? fallback, headRef };
   });
 
   const entryResolver = GraphQLResolver.aliased(client.DiffFileEntry, {

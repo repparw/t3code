@@ -634,9 +634,6 @@ const checkContextsPage = (
     },
   });
 
-const pullRequestRefs = encodeJson({ base: { sha: "a1b2c3d" }, head: { sha: "b1c2d3e" } });
-const pullRequestMergeBase = encodeJson({ merge_base_commit: { sha: "c1d2e3f" } });
-
 const workflowApprovalInput = {
   ...pullRequestInput,
   headSha: "abc123",
@@ -3338,32 +3335,103 @@ layer("GitHubPullRequestApi.layer", (it) => {
     }),
   );
 
-  it.effect("expands a pull request file from its merge base, not the moved base tip", () =>
-    Effect.gen(function* () {
-      const answers: Record<string, string> = {
-        "repos/acme/web/pulls/7": pullRequestRefs,
-        "repos/acme/web/compare/a1b2c3d...b1c2d3e?per_page=1&page=2": pullRequestMergeBase,
-        "repos/acme/web/contents/src/a.ts?ref=a1b2c3d": "base tip\n",
-        "repos/acme/web/contents/src/a.ts?ref=c1d2e3f": "merge base\n",
-        "repos/acme/web/contents/src/a.ts?ref=b1c2d3e": "head\n",
-      };
-      mockedExecute.mockImplementation((call) =>
-        Effect.succeed(output(call.kind === "rest" ? (answers[call.path] ?? "") : "")),
-      );
-      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+  it.effect(
+    "expands ten changed files from one merge base while checking live refs each time",
+    () =>
+      Effect.gen(function* () {
+        const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+        const base = "a".repeat(40);
+        const head = "b".repeat(40);
+        const merge = "c".repeat(40);
+        const refs = "repos/acme/web/pulls/7";
+        const compare = `repos/acme/web/compare/${base}...${head}?per_page=1&page=2`;
+        const answers: Record<string, string> = {
+          [refs]: encodeJson({ base: { sha: base }, head: { sha: head } }),
+          [compare]: encodeJson({ merge_base_commit: { sha: merge } }),
+        };
+        mockedExecute.mockImplementation((call) =>
+          Effect.succeed(output(call.kind === "rest" ? (answers[call.path] ?? "") : "")),
+        );
+        const expected: string[] = [];
+        for (let i = 0; i < 10; i++) {
+          const path = `src/file${i}.ts`;
+          const oldFile = `repos/acme/web/contents/${path}?ref=${merge}`;
+          const newFile = `repos/acme/web/contents/${path}?ref=${head}`;
+          answers[oldFile] = `merge base ${i}\n`;
+          answers[newFile] = `head ${i}\n`;
+          expected.push(refs);
+          if (i === 0) expected.push(compare);
+          expected.push(oldFile, newFile);
+          const contents = yield* cli.getPullRequestDiffFileContents({
+            ...pullRequestInput,
+            changeType: "change",
+            oldPath: path,
+            newPath: path,
+          });
+          expect(contents).toEqual({
+            oldContents: `merge base ${i}\n`,
+            newContents: `head ${i}\n`,
+          });
+        }
+        expect(mockedExecute.mock.calls.map((_, i) => pathAt(i))).toEqual(expected);
+      }).pipe(
+        Effect.provideService(GitHubRequestPolicy.GitHubCredentialRepository, {
+          host: "github.com",
+          repository: "acme/web",
+          held: { token: Redacted.make("token"), fingerprint: "account" },
+        }),
+      ),
+  );
 
-      const contents = yield* cli.getPullRequestDiffFileContents({
-        cwd: "/w",
-        repository: "acme/web",
-        host: "github.com",
-        number: 7,
-        changeType: "change",
-        oldPath: "src/a.ts",
-        newPath: "src/a.ts",
-      });
-
-      expect(contents).toEqual({ oldContents: "merge base\n", newContents: "head\n" });
-    }),
+  it.effect(
+    "retries unavailable merge bases and scopes successes to both tips and the account",
+    () =>
+      Effect.gen(function* () {
+        const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+        const expand = (fingerprint: string) =>
+          cli
+            .getPullRequestDiffFileContents({
+              ...pullRequestInput,
+              changeType: "change",
+              oldPath: "a",
+              newPath: "a",
+            })
+            .pipe(
+              Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
+                host: pullRequestInput.host,
+                token: Redacted.make(fingerprint),
+                credentialFingerprint: fingerprint,
+              }),
+            );
+        let base = "1".repeat(40);
+        let head = "2".repeat(40);
+        const merge = "3".repeat(40);
+        let attempts = 0;
+        mockedExecute.mockImplementation((call) => {
+          if (call.kind !== "rest") return assert.fail("Expected a REST request");
+          if (call.path.endsWith("/pulls/7")) {
+            return Effect.succeed(output(encodeJson({ base: { sha: base }, head: { sha: head } })));
+          }
+          if (call.path.includes("/compare/")) {
+            attempts++;
+            if (attempts === 1) return Effect.fail(diffRefused);
+            if (attempts === 2) return Effect.succeed(output("{}"));
+            return Effect.succeed(output(encodeJson({ merge_base_commit: { sha: merge } })));
+          }
+          return Effect.succeed(output(call.path.split("?ref=")[1] ?? ""));
+        });
+        expect((yield* expand("alice")).oldContents).toBe(base);
+        expect((yield* expand("alice")).oldContents).toBe(base);
+        expect((yield* expand("alice")).oldContents).toBe(merge);
+        yield* expand("alice");
+        expect(attempts).toBe(3);
+        yield* expand("bob");
+        head = "4".repeat(40);
+        yield* expand("bob");
+        base = "5".repeat(40);
+        yield* expand("bob");
+        expect(attempts).toBe(6);
+      }),
   );
 
   it.effect("verifies a REST-forbidden account through GraphQL with the pinned credential", () =>
