@@ -15,7 +15,7 @@ import {
 import { issueKeyIncludesScope } from "@t3tools/client-runtime/issue-presentation";
 import type { MergedIssueList } from "@t3tools/client-runtime/state/issues";
 import { issueTrackerDetailText } from "@t3tools/client-runtime/state/issue-trackers";
-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { environmentConnectionAtom, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   IssueInvolvement,
@@ -38,6 +38,7 @@ import {
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
 import { ListDataSource, List, type ListRenderers, Text, View } from "nitro-ui-renderer";
 
+import { connectionAtomRuntime } from "../../connection/runtime.ts";
 import { type MessageResolver, m as mNow, useMessages } from "../../i18n/messages.ts";
 import { useSelectedSplitDetail } from "../../navigation/rootNavigation.ts";
 import { selectSplitDetail, useIsSplitExpanded, useSplitRole } from "../../navigation/splitView.ts";
@@ -326,14 +327,38 @@ export function IssuesScreen() {
   const list = useAtomValue(listAtom);
   const returning = useAtomValue(appReturningAtom);
   const listKey = JSON.stringify(targets);
-  // The pull-to-refresh spinner follows the reads it started, on the list it started on.
-  if (pulledKey !== null && (pulledKey !== listKey || !list.isPending)) setPulledKey(null);
 
   const [pagesState, setPagesState] = useState<{
     readonly generation: number;
     readonly map: ReadonlyMap<EnvironmentId, HeldIssuePage>;
     readonly loadingMore: boolean;
   }>({ generation: 0, map: new Map(), loadingMore: false });
+  if (pulledKey !== null && (pulledKey !== listKey || !list.isPending)) {
+    setPulledKey(null);
+    if (pulledKey === listKey) {
+      // A pull can reuse page one even when later issues changed. Check the query's own
+      // connection because an offline cache hit also settles as a success.
+      const map = new Map(pagesState.map);
+      for (const target of targets) {
+        const page = map.get(target.environmentId);
+        if (!page || Object.keys(page.depth).length === 0) continue;
+        const result = appAtomRegistry.get(issues.list(target));
+        const connection = appAtomRegistry.get(
+          environmentConnectionAtom(connectionAtomRuntime, target.environmentId),
+        );
+        const rereading =
+          connection._tag === "Success" &&
+          connection.value?.[0].phase === "connected" &&
+          result._tag === "Success" &&
+          !result.waiting &&
+          result.value === page.answer
+            ? result.value
+            : null;
+        if (page.rereading !== rereading) map.set(target.environmentId, { ...page, rereading });
+      }
+      setPagesState({ ...pagesState, map });
+    }
+  }
   // The label and assignee filters change on their picker screen; pages past the head go with them.
   const filtersKey = JSON.stringify([labels, assignee?.login ?? null]);
   const [pagesScope, setPagesScope] = useState({ filtersKey, listKey });
