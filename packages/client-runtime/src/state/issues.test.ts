@@ -126,7 +126,6 @@ describe("createIssueCommentPager", () => {
 });
 
 describe("createMergedIssueListAtoms", () => {
-  const connected = Atom.make(true);
   const answer: IssueListResult = {
     viewers: {},
     trackers: [],
@@ -150,7 +149,6 @@ describe("createMergedIssueListAtoms", () => {
       return atom;
     };
     const listings = createMergedIssueListAtoms({
-      listConnected: () => connected,
       list,
       refreshList: (registry, target) => registry.refresh(list(target)),
     });
@@ -172,40 +170,11 @@ describe("createMergedIssueListAtoms", () => {
     }
   });
 
-  it("keeps a disconnected list as a fallback until the reconnect read answers", () => {
-    const environmentId = EnvironmentId.make("peer");
-    const query = Atom.make(AsyncResult.success(answer));
-    const lists = createMergedIssueListAtoms({
-      list: () => query,
-      listConnected: () => connected,
-      refreshList: () => {},
-    });
-    const registry = AtomRegistry.make();
-    const listing = lists.atom([{ environmentId, input: { state: "open" } }]);
-    const current = () => registry.get(listing).answers;
-    try {
-      registry.mount(listing);
-      expect(current()).toEqual([[environmentId, answer, false]]);
-      registry.set(connected, false);
-      expect(current()).toEqual([[environmentId, answer, true]]);
-      registry.set(query, AsyncResult.success(answer, { waiting: true }));
-      registry.set(connected, true);
-      expect(current()).toEqual([[environmentId, answer, true]]);
-      registry.set(query, AsyncResult.success(answer));
-      expect(current()).toEqual([[environmentId, answer, false]]);
-      registry.set(query, AsyncResult.success(answer, { waiting: true }));
-      expect(current()).toEqual([[environmentId, answer, false]]);
-    } finally {
-      registry.dispose();
-    }
-  });
-
   it("does not count a retry after a failure as a first load, unless another list is on its first", () => {
     const initial = (): AsyncResult.AsyncResult<IssueListResult, string> =>
       AsyncResult.initial(true);
     const results = { retried: Atom.make(initial()), other: Atom.make(initial()) };
     const listings = createMergedIssueListAtoms({
-      listConnected: () => connected,
       list: (target) => (target.environmentId === "retried" ? results.retried : results.other),
       refreshList: () => {},
     });

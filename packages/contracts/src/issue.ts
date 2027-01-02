@@ -364,7 +364,6 @@ export type IssueTrackerSummary = typeof IssueTrackerSummary.Type;
 
 export const IssueListProjectError = Schema.Struct({
   projectId: ProjectId,
-  scope: Schema.optional(TrimmedNonEmptyString),
   projectTitle: TrimmedNonEmptyString,
   message: TrimmedNonEmptyString,
 });

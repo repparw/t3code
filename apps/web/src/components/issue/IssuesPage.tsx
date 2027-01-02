@@ -297,7 +297,7 @@ export function IssuesPage() {
   const keys = new Map(
     targets.map(({ environmentId, input }) => [environmentId, JSON.stringify(input)] as const),
   );
-  const held = holdIssuePages(list.answers, pages, keys, hiddenProjects);
+  const held = holdIssuePages(list.answers, pages, keys);
   const activeList = useRef<{ keys: typeof keys; readAnswers: typeof list.readAnswers } | null>(
     null,
   );

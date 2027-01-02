@@ -639,7 +639,6 @@ const make = Effect.gen(function* () {
             );
             errors.push({
               projectId: project.project.id,
-              ...(forked ? { scope: project.scope } : {}),
               projectTitle: forked
                 ? `${project.project.title} (${project.scope})`
                 : project.project.title,

@@ -36,7 +36,6 @@ import {
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
   createEnvironmentQueryAtomFamily,
-  environmentConnectionAtom,
   isAwaitingAnswer,
   selectEnvironmentQueryData,
 } from "./runtime.ts";
@@ -521,12 +520,6 @@ export function createIssueEnvironmentAtoms<R, E>(
       refreshTrigger: ({ environmentId }) => linkedThreadSignals(environmentId),
     }),
     list,
-    listConnected: Atom.family((environmentId: EnvironmentId) =>
-      Atom.map(environmentConnectionAtom(runtime, environmentId), (result) => {
-        const connection = selectEnvironmentQueryData(result);
-        return connection?.[0].phase === "connected" && Option.isSome(connection[1]);
-      }),
-    ),
     refreshList(
       registry: AtomRegistry.AtomRegistry,
       target: IssueListTarget,
@@ -629,15 +622,9 @@ export interface IssueListTarget {
   readonly input: IssueListInput;
 }
 
-export type IssueListAnswer = readonly [
-  environmentId: EnvironmentId,
-  answer: IssueListResult,
-  retained?: boolean,
-];
-
 export interface MergedIssueList {
   /** One answer per environment that has one, in target order. */
-  readonly answers: ReadonlyArray<IssueListAnswer>;
+  readonly answers: ReadonlyArray<readonly [EnvironmentId, IssueListResult]>;
   /** The first environment that failed outright; the others may still have answered. */
   readonly failure: Cause.Cause<unknown> | null;
   readonly isPending: boolean;
@@ -667,15 +654,13 @@ function refreshFailed<Target, A, E>(
 /**
  * One listing read across every environment at once: React cannot subscribe to a list of atoms
  * whose length changes, so the fan-out lives in one derived atom keyed by the targets. An
- * environment that fails can still contribute its last answer. Retry reloads only
+ * environment that fails contributes nothing rather than blanking the list. Retry reloads only
  * the environments that failed, so a read still in flight elsewhere is not restarted.
  */
 export function createMergedIssueListAtoms<E>({
   list,
-  listConnected,
   refreshList,
 }: {
-  readonly listConnected: (environmentId: EnvironmentId) => Atom.Atom<boolean>;
   readonly list: (
     target: IssueListTarget,
   ) => Atom.Atom<AsyncResult.AsyncResult<IssueListResult, E>>;
@@ -688,8 +673,7 @@ export function createMergedIssueListAtoms<E>({
   const empty = Atom.make(NO_ISSUE_LISTS).pipe(Atom.withLabel("issues:merged-list:empty"));
   const family = Atom.family((key: string) =>
     Atom.make((get): MergedIssueList => {
-      const previous = Option.getOrUndefined(get.self<MergedIssueList>());
-      const answers: IssueListAnswer[] = [];
+      const answers: Array<readonly [EnvironmentId, IssueListResult]> = [];
       let failure: Cause.Cause<unknown> | null = null;
       let isPending = false;
       let awaitingFirstAnswer = false;
@@ -699,15 +683,7 @@ export function createMergedIssueListAtoms<E>({
         awaitingFirstAnswer ||= isAwaitingAnswer(result);
         if (result._tag === "Failure" && failure === null) failure = result.cause;
         const value = Option.getOrNull(AsyncResult.value(result));
-        if (value === null) continue;
-        const { environmentId } = target;
-        // A disconnected persisted query succeeds with its cache. Reconnecting only starts a read.
-        const retained =
-          result._tag === "Failure" ||
-          !get(listConnected(environmentId)) ||
-          (result.waiting &&
-            !previous?.answers.some(([id, , fallback]) => id === environmentId && !fallback));
-        answers.push([environmentId, value, retained]);
+        if (value !== null) answers.push([target.environmentId, value]);
       }
       return { answers, failure, isPending, awaitingFirstAnswer };
     }).pipe(Atom.withLabel(`issues:merged-list:${key}`)),
