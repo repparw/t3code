@@ -3518,6 +3518,7 @@ function backgroundWaitKey(taskIds: ReadonlyArray<string>) {
 // Keep in sync with OrchestratorToolkit Tool.Readonly annotations; ClaudeAdapter.test.ts checks this.
 export const CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
   "mcp__t3-code__orchestrator_capabilities",
+  "mcp__t3-code__usage_limits",
   "mcp__t3-code__list_scheduled_tasks",
   CLAUDE_BACKGROUND_WAIT_TOOL,
   "mcp__t3-code__t3_thread_list",

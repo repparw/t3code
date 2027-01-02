@@ -41,6 +41,8 @@ import {
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadWaitInput,
   OrchestratorMcpThreadWaitResult,
+  OrchestratorMcpUsageLimitsInput,
+  OrchestratorMcpUsageLimitsResult,
 } from "@t3tools/contracts/orchestratorMcp";
 import {
   ThreadMetadataMcpUpdateInput,
@@ -52,12 +54,14 @@ import * as Toolkit from "effect/ai/Toolkit";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
+import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
+import * as UsageLimitsService from "../../../usage/UsageLimitsService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
@@ -82,6 +86,11 @@ const threadMetadataDependencies = [
   ThreadManagementService.ThreadManagementService,
   ThreadMetadataMcpService.ThreadMetadataMcpService,
 ];
+const usageLimitsDependencies = [
+  McpInvocationContext.McpInvocationContext,
+  ServerEnvironment.ServerEnvironment,
+  UsageLimitsService.UsageLimitsService,
+];
 
 const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   description:
@@ -93,6 +102,20 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   dependencies,
 })
   .annotate(Tool.Title, "Get orchestration capabilities")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const UsageLimitsTool = Tool.make("usage_limits", {
+  description:
+    "Read cached subscription quota and usage limits: remaining percentages, reset times, and freshness. Never refreshes providers or consumes resets.",
+  parameters: OrchestratorMcpUsageLimitsInput,
+  success: OrchestratorMcpUsageLimitsResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: usageLimitsDependencies,
+})
+  .annotate(Tool.Title, "Read cached usage limits")
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
@@ -405,6 +428,7 @@ const EnvironmentUnlinkTool = Tool.make("t3_environment_unlink", {
 
 export const OrchestratorToolkit = Toolkit.make(
   OrchestratorCapabilitiesTool,
+  UsageLimitsTool,
   DelegateTaskTool,
   TaskStatusTool,
   TaskCancelTool,

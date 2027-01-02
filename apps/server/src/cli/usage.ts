@@ -6,16 +6,10 @@ import {
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_VERSION,
 } from "@t3tools/contracts/environment";
-import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
 import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
 import type { ServerConfig as ServerConfigSnapshot } from "@t3tools/contracts/server";
 import { UsageDay, type UsageSummary } from "@t3tools/contracts/usage";
-import {
-  collectHttpQuotaSources,
-  collectLimitAccounts,
-  collectLimitNotices,
-  remainingPercent,
-} from "@t3tools/shared/usageLimits";
+import { buildCachedUsageLimitsReport } from "@t3tools/shared/usageLimits";
 import { CacheSavings } from "@t3tools/shared/usageMerge";
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
@@ -58,55 +52,15 @@ const CalendarDay = UsageDay.check(
   ),
 );
 
-const reportWindow = (window: ServerProviderUsageWindow) => ({
-  ...window,
-  remainingPercent: remainingPercent(window),
-});
-
 function limitsReport(snapshot: ServerConfigSnapshot, readAt: string) {
-  const presentations = new Map([
-    [
-      snapshot.environment.environmentId,
-      {
-        entry: { target: { label: snapshot.environment.label } },
-        serverConfig: snapshot,
-      },
-    ],
-  ]);
-  return {
+  return buildCachedUsageLimitsReport({
+    environmentId: snapshot.environment.environmentId,
+    environmentLabel: snapshot.environment.label,
+    providers: snapshot.providers,
+    usageLimitSources: snapshot.usageLimitSources,
     readAt,
-    cached: true,
-    accounts: collectLimitAccounts(presentations).map((account) => ({
-      id: account.key,
-      driver: account.driver,
-      displayName: account.displayName,
-      email: account.email,
-      plan: account.plan,
-      sourceLabel: account.sourceLabel,
-      limits: {
-        checkedAt: account.limits.checkedAt,
-        windows: account.limits.windows.map(reportWindow),
-        ...(account.limits.resetCredits
-          ? {
-              resetCredits: {
-                availableCount: account.limits.resetCredits.availableCount,
-                nextExpiresAt: account.limits.resetCredits.nextExpiresAt,
-              },
-            }
-          : {}),
-      },
-    })),
-    quotaSources: collectHttpQuotaSources(presentations).map((source) => ({
-      id: source.id,
-      label: source.label,
-      checkedAt: source.checkedAt,
-      accounts: source.quotaAccounts?.map((account) => ({
-        ...account,
-        windows: account.windows.map(reportWindow),
-      })),
-    })),
-    notices: collectLimitNotices(presentations),
-  };
+    includeEmail: true,
+  });
 }
 
 function usageReport(name: "tokens" | "cost", summary: UsageSummary) {

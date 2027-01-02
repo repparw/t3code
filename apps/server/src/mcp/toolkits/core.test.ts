@@ -20,6 +20,7 @@ import type {
 import {
   OrchestratorMcpFailure,
   OrchestratorMcpThreadReadResult,
+  OrchestratorMcpUsageLimitsResult,
 } from "@t3tools/contracts/orchestratorMcp";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
@@ -66,6 +67,7 @@ import * as ThreadViewers from "../../orchestration-v2/ThreadViewers.ts";
 import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as PreviewBrowser from "../../preview/PreviewBrowser.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
+import * as ProviderRegistryMock from "../../provider/testUtils/providerRegistryMock.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import * as AnalyticsService from "../../telemetry/AnalyticsService.ts";
 import * as McpHttpServer from "../McpHttpServer.ts";
@@ -88,6 +90,7 @@ const declaredFailure = (result: McpSchema.CallToolResult) => {
 
 const decodeMcpAttachmentInput = Schema.decodeUnknownEffect(McpAttachmentInput);
 const decodeThreadReadResult = Schema.decodeUnknownEffect(OrchestratorMcpThreadReadResult);
+const decodeUsageLimitsResult = Schema.decodeUnknownEffect(OrchestratorMcpUsageLimitsResult);
 
 const scope: McpInvocationContext.McpInvocationScope = {
   environmentId,
@@ -1507,3 +1510,137 @@ it.effect("replays an attachment send after the client loses the reply", () => {
     ),
   );
 });
+
+it.effect(
+  "usage_limits serves read-only outside clients, enforces scope, and forwards linked environments",
+  () =>
+    Effect.gen(function* () {
+      const forwarded: Array<unknown> = [];
+      const remoteAnswer = {
+        readAt: "2026-10-01T12:00:00.000Z",
+        cached: true as const,
+        accounts: [],
+        quotaSources: [],
+        notices: ["Remote host notice"],
+      };
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const call = (
+          callerScope: McpInvocationContext.McpInvocationScope,
+          args: Record<string, unknown> = {},
+        ) =>
+          server
+            .callTool({ name: "usage_limits", arguments: args })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, callerScope),
+              Effect.provideService(McpSchema.McpServerClient, client),
+            );
+
+        // Read-only outside client (no thread) succeeds and returns cached snapshot.
+        const ok = yield* call(clientScope("read-only"));
+        expect(ok.isError).not.toBe(true);
+        const parsed = yield* decodeUsageLimitsResult(ok.structuredContent);
+        expect(parsed).toEqual({
+          readAt: "1970-01-01T00:00:00.000Z",
+          cached: true,
+          accounts: [
+            {
+              id: `${environmentId}:codex`,
+              driver: "codex",
+              displayName: "Codex",
+              sourceLabel: null,
+              limits: {
+                checkedAt: "1969-12-31T23:59:00.000Z",
+                ageSeconds: 60,
+                windows: [
+                  {
+                    id: "primary",
+                    kind: "session",
+                    label: "Session",
+                    usedPercent: 25,
+                    remainingPercent: 75,
+                    resetsAt: "1970-01-01T05:00:00.000Z",
+                  },
+                ],
+              },
+            },
+          ],
+          quotaSources: [],
+          notices: [],
+        });
+        expect(JSON.stringify(parsed)).not.toContain("private@example.test");
+
+        // Missing orchestration capability is denied.
+        expect(
+          declaredFailure(
+            yield* call({ ...clientScope("read-only"), capabilities: new Set<never>() }),
+          ),
+        ).toMatchObject({ code: "capability_denied" });
+
+        // Credential for another environment is denied.
+        expect(
+          declaredFailure(
+            yield* call({
+              ...clientScope("read-only"),
+              environmentId: EnvironmentId.make("other-environment"),
+            }),
+          ),
+        ).toMatchObject({ code: "capability_denied" });
+
+        // Linked environmentId forwards through PeerForwarding.
+        const linked = yield* call(clientScope("read-only"), { environmentId: "peer-host" });
+        expect(linked.isError).not.toBe(true);
+        expect(yield* decodeUsageLimitsResult(linked.structuredContent)).toEqual(remoteAnswer);
+        expect(forwarded).toEqual([{ target: "peer-host", tool: "usage_limits" }]);
+      }).pipe(
+        Effect.provide(
+          McpHttpServer.layerOrchestratorToolkit.pipe(
+            Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+            Layer.provide(
+              ProviderRegistryMock.layer([
+                {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  driver: ProviderDriverKind.make("codex"),
+                  displayName: "Codex",
+                  enabled: true,
+                  installed: true,
+                  version: null,
+                  status: "ready",
+                  auth: { status: "authenticated", email: "private@example.test" },
+                  checkedAt: "1969-12-31T23:59:00.000Z",
+                  models: [],
+                  slashCommands: [],
+                  skills: [],
+                  usageLimits: {
+                    checkedAt: "1969-12-31T23:59:00.000Z",
+                    windows: [
+                      {
+                        id: "primary",
+                        kind: "session",
+                        label: "Session",
+                        usedPercent: 25,
+                        resetsAt: "1970-01-01T05:00:00.000Z",
+                      },
+                    ],
+                  },
+                },
+              ]),
+            ),
+            Layer.provide(
+              Layer.effect(
+                PeerForwarding.PeerForwarding,
+                Effect.map(PeerForwarding.PeerForwarding, (real) => ({
+                  ...real,
+                  call: (_scope, tool, target) => {
+                    forwarded.push({ target, tool: tool.name });
+                    return Effect.succeed(remoteAnswer as never);
+                  },
+                })),
+              ),
+            ),
+            Layer.provide(layerCoreSupport()),
+          ),
+        ),
+      );
+    }),
+);

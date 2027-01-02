@@ -7,6 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   type LimitAccount,
+  buildCachedUsageLimitsReport,
   collectExternalUsageLinks,
   collectLimitNotices,
   collectProviderUsageLimits,
@@ -1396,5 +1397,84 @@ describe("external usage links", () => {
     const presentations = managed({ status });
     expect(collectExternalUsageLinks(presentations)).toHaveLength(links);
     expect(collectLimitNotices(presentations)).toHaveLength(notices);
+  });
+});
+
+describe("buildCachedUsageLimitsReport", () => {
+  it("uses safe MCP-only hub IDs and notices when includeEmail is false while preserving CLI output", () => {
+    const input = {
+      environmentId: EnvironmentId.make("env-a"),
+      environmentLabel: "Laptop",
+      readAt: "2026-09-03T12:05:00.000Z",
+      providers: [],
+      usageLimitSources: [
+        {
+          id: UsageLimitSourceId.make("hub"),
+          kind: "cliproxy" as const,
+          label: "Hub",
+          endpoint: "https://hub.internal.example/proxy",
+          checkedAt: "2026-09-03T12:00:00.000Z",
+          accounts: [
+            {
+              id: "claude-same@example.com.json",
+              driver: ProviderDriverKind.make("claudeAgent"),
+              email: "same@example.com",
+              workspaceId: "ws-1",
+              usageLimits: {
+                checkedAt: "2026-09-03T12:00:00.000Z",
+                windows: [window],
+              },
+            },
+            {
+              id: "anon@example.com.json",
+              driver: ProviderDriverKind.make("claudeAgent"),
+              usageLimits: {
+                checkedAt: "2026-09-03T12:00:00.000Z",
+                windows: [window],
+              },
+            },
+            {
+              id: "broken@example.test.json",
+              driver: ProviderDriverKind.make("codex"),
+              email: "broken@example.test",
+              usageLimits: {
+                checkedAt: "2026-09-03T12:00:00.000Z",
+                windows: [],
+                unavailable: { reason: "probeFailed" as const, message: "token rejected" },
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const mcpReport = buildCachedUsageLimitsReport({ ...input, includeEmail: false });
+    expect(
+      mcpReport.accounts.map((account) => ({ id: account.id, displayName: account.displayName })),
+    ).toEqual([
+      { id: "env-a:hub:claudeAgent:1", displayName: null },
+      { id: "env-a:hub:claudeAgent:2", displayName: null },
+    ]);
+    expect(mcpReport.notices).toEqual(["Hub (codex): Could not read limits."]);
+    const mcpSerialized = JSON.stringify(mcpReport);
+    expect(mcpSerialized).not.toContain("claude-same@example.com");
+    expect(mcpSerialized).not.toContain("same@example.com");
+    expect(mcpSerialized).not.toContain("anon@example.com");
+    expect(mcpSerialized).not.toContain("broken@example.test");
+    expect(mcpSerialized).not.toContain("hub.internal.example");
+    expect(mcpSerialized).not.toContain("ws-1");
+    expect(mcpSerialized).not.toContain(".json");
+    expect(mcpSerialized).not.toContain("token rejected");
+
+    const cliReport = buildCachedUsageLimitsReport({ ...input, includeEmail: true });
+    expect(cliReport.accounts[0]).toMatchObject({
+      id: "env-a:hub:claude-same@example.com.json:ws-1",
+      email: "same@example.com",
+    });
+    expect(cliReport.accounts[1]).toMatchObject({
+      id: "https://hub.internal.example/proxy:anon@example.com.json",
+      displayName: "anon@example.com",
+    });
+    expect(cliReport.notices).toEqual(["Hub · broken@example.test: token rejected"]);
   });
 });
