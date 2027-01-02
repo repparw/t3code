@@ -100,9 +100,10 @@ describe("UsageLimitsService", () => {
         expect(decoded.cached).toBe(true);
 
         // Two native Codex instances + one duplicate CLI Proxy hub account merge into one account
-        // using the freshest checkedAt reading (10:03:00Z -> 120s old), while keeping the separate
-        // Claude hub-only account and omitting disabled and signed-out instances.
-        expect(decoded.accounts).toHaveLength(2);
+        // using the freshest checkedAt reading (10:03:00Z -> 120s old), while keeping the two
+        // separate Claude hub-only accounts (with safe MCP-only IDs) and omitting disabled and
+        // signed-out instances.
+        expect(decoded.accounts).toHaveLength(3);
 
         const codex = decoded.accounts.find((account) => account.driver === "codex");
         expect(codex).toEqual({
@@ -140,30 +141,51 @@ describe("UsageLimitsService", () => {
           },
         });
 
-        const hubClaude = decoded.accounts.find((account) => account.driver === "claudeAgent");
-        expect(hubClaude).toEqual({
-          id: `${environmentId}:hub-main:hub-claude.json`,
-          driver: "claudeAgent",
-          displayName: "hub-claude",
-          plan: "Max",
-          sourceLabel: "Team Hub",
-          limits: {
-            checkedAt: "2026-10-01T10:06:00.000Z",
-            // Clock skew (checkedAt > readAt) clamps to 0 rather than reporting negative age.
-            ageSeconds: 0,
-            zeroSpendCap: true,
-            windows: [
-              {
-                id: "five_hour",
-                kind: "session",
-                label: "Session",
-                usedPercent: 35,
-                remainingPercent: 65,
-                resetsAt: "2026-10-01T14:00:00.000Z",
-              },
-            ],
+        const hubClaudes = decoded.accounts.filter((account) => account.driver === "claudeAgent");
+        expect(hubClaudes).toEqual([
+          {
+            id: `${environmentId}:hub:claudeAgent:1`,
+            driver: "claudeAgent",
+            displayName: null,
+            plan: "Max",
+            sourceLabel: "Team Hub",
+            limits: {
+              checkedAt: "2026-10-01T10:06:00.000Z",
+              // Clock skew (checkedAt > readAt) clamps to 0 rather than reporting negative age.
+              ageSeconds: 0,
+              zeroSpendCap: true,
+              windows: [
+                {
+                  id: "five_hour",
+                  kind: "session",
+                  label: "Session",
+                  usedPercent: 35,
+                  remainingPercent: 65,
+                  resetsAt: "2026-10-01T14:00:00.000Z",
+                },
+              ],
+            },
           },
-        });
+          {
+            id: `${environmentId}:hub:claudeAgent:2`,
+            driver: "claudeAgent",
+            displayName: null,
+            sourceLabel: "Team Hub",
+            limits: {
+              checkedAt: "2026-10-01T10:04:00.000Z",
+              ageSeconds: 60,
+              windows: [
+                {
+                  id: "five_hour",
+                  kind: "session",
+                  label: "Session",
+                  usedPercent: 10,
+                  remainingPercent: 90,
+                },
+              ],
+            },
+          },
+        ]);
 
         expect(decoded.quotaSources).toEqual([
           {
@@ -190,11 +212,17 @@ describe("UsageLimitsService", () => {
           },
         ]);
 
-        expect(decoded.notices).toContain("Team Hub · broken-hub-account: Could not read limits.");
+        expect(decoded.notices).toContain("Team Hub (codex): Could not read limits.");
 
         const serialized = JSON.stringify(decoded);
         expect(serialized).not.toContain("alice@example.test");
+        expect(serialized).not.toContain("claude-same@example.com");
+        expect(serialized).not.toContain("same@example.com");
+        expect(serialized).not.toContain("anon-hub@example.test");
         expect(serialized).not.toContain("broken@example.test");
+        expect(serialized).not.toContain("hub.private.example");
+        expect(serialized).not.toContain("ws-private");
+        expect(serialized).not.toContain(".json");
         expect(serialized).not.toContain("secret-fingerprint");
         expect(serialized).not.toContain("secret-credit-id");
         expect(serialized).not.toContain("redeem");
@@ -295,6 +323,7 @@ describe("UsageLimitsService", () => {
                 id: UsageLimitSourceId.make("hub-main"),
                 kind: "cliproxy",
                 label: "Team Hub",
+                endpoint: "https://hub.private.example/v1",
                 checkedAt: "2026-10-01T10:03:00.000Z",
                 accounts: [
                   // Fresher reading for the same Codex account deduplicates with native instance.
@@ -327,9 +356,12 @@ describe("UsageLimitsService", () => {
                       },
                     },
                   },
+                  // Hub-only account whose auth filename contains an email + workspaceId.
                   {
-                    id: "hub-claude.json",
+                    id: "claude-same@example.com.json",
                     driver: ProviderDriverKind.make("claudeAgent"),
+                    email: "same@example.com",
+                    workspaceId: "ws-private",
                     plan: "Max",
                     usageLimits: {
                       checkedAt: "2026-10-01T10:06:00.000Z",
@@ -345,9 +377,25 @@ describe("UsageLimitsService", () => {
                       ],
                     },
                   },
-                  // Failed hub account: appears in notices without exposing its email.
+                  // Email-less hub-only account whose filename holds an email on a remote endpoint.
                   {
-                    id: "broken-hub-account.json",
+                    id: "anon-hub@example.test.json",
+                    driver: ProviderDriverKind.make("claudeAgent"),
+                    usageLimits: {
+                      checkedAt: "2026-10-01T10:04:00.000Z",
+                      windows: [
+                        {
+                          id: "five_hour",
+                          kind: "session",
+                          label: "Session",
+                          usedPercent: 10,
+                        },
+                      ],
+                    },
+                  },
+                  // Failed hub account whose auth filename is an email: notice omits filename/email.
+                  {
+                    id: "broken@example.test.json",
                     driver: ProviderDriverKind.make("codex"),
                     email: "broken@example.test",
                     usageLimits: {

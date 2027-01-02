@@ -565,7 +565,6 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
 /** Hub accounts whose read failed and that no other report shows as a row, with their names. */
 export function unshownFailedHubAccounts(
   presentations: LimitPresentations,
-  includeEmail = true,
 ): ReadonlyMap<UsageLimitSourceAccount, string> {
   const resolveKey = limitAccountKeyResolver(presentations);
   const shownRows = new Set<string>();
@@ -591,7 +590,7 @@ export function unshownFailedHubAccounts(
         const row = hubRowKey(resolveKey, environmentId, source, account);
         if (shownRows.has(row)) continue;
         shownRows.add(row);
-        failed.set(account, (includeEmail ? account.email : undefined) ?? hubAccountName(account));
+        failed.set(account, account.email ?? hubAccountName(account));
       }
     }
   }
@@ -994,11 +993,12 @@ export function collectLimitNotices(
   copy: LimitNoticeCopy = DEFAULT_LIMIT_NOTICE_COPY,
   options?: { readonly includeEmail?: boolean | undefined },
 ): readonly string[] {
+  const includeEmail = options?.includeEmail ?? true;
   const label = (environmentLabel: string, subject: string) =>
     presentations.size > 1 ? `${environmentLabel} · ${subject}` : subject;
   const notices = new Set<string>();
   // A failed hub read needs no notice when another report already shows the account's row.
-  const failedAccounts = unshownFailedHubAccounts(presentations, options?.includeEmail ?? true);
+  const failedAccounts = unshownFailedHubAccounts(presentations);
   for (const presentation of presentations.values()) {
     const environmentLabel = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
@@ -1035,6 +1035,13 @@ export function collectLimitNotices(
       for (const account of source.accounts) {
         const name = failedAccounts.get(account);
         if (name === undefined) continue;
+        if (!includeEmail) {
+          // Omit raw hub auth filenames, emails, and diagnostics in agent-facing notices.
+          notices.add(
+            `${label(environmentLabel, source.label)} (${account.driver}): ${copy.probeFailed()}`,
+          );
+          continue;
+        }
         const notice = limitsNotice(account.usageLimits, copy);
         notices.add(`${label(environmentLabel, source.label)} · ${name}: ${notice}`);
       }
@@ -1090,13 +1097,21 @@ export function buildCachedUsageLimitsReport(input: CachedUsageLimitsReportInput
     ...window,
     remainingPercent: remainingPercent(window),
   });
+  const hubCountsByDriver = new Map<ServerProvider["driver"], number>();
+  const safeRowId = (account: LimitAccount): string => {
+    if (includeEmail || account.environments.length > 0) return account.key;
+    // Hub-only keys can embed auth filenames (emails), remote hub endpoints, and workspace ids.
+    const nextIndex = (hubCountsByDriver.get(account.driver) ?? 0) + 1;
+    hubCountsByDriver.set(account.driver, nextIndex);
+    return `${input.environmentId}:hub:${account.driver}:${nextIndex}`;
+  };
   return {
     readAt: input.readAt,
     cached: true as const,
     accounts: collectLimitAccounts(presentations).map((account) => ({
-      id: account.key,
+      id: safeRowId(account),
       driver: account.driver,
-      displayName: account.displayName,
+      displayName: !includeEmail && account.environments.length === 0 ? null : account.displayName,
       ...(includeEmail && account.email !== undefined ? { email: account.email } : {}),
       ...(account.plan !== undefined ? { plan: account.plan } : {}),
       sourceLabel: account.sourceLabel,
