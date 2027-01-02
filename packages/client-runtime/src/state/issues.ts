@@ -511,17 +511,6 @@ export function createIssueEnvironmentAtoms<R, E>(
       environmentId,
       input: input.labels === undefined ? input : { ...input, labels: [...input.labels].sort() },
     });
-  // Each command owns its single-flight scheduler. A new pagination generation must not
-  // join an older request even if the first page returns the same cursor.
-  const createListPage = () =>
-    createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:issues:list-page",
-      tag: WS_METHODS.issuesList,
-      concurrency: {
-        mode: "singleFlight",
-        key: ({ environmentId, input }) => JSON.stringify([environmentId, input]),
-      },
-    });
   return {
     /** The threads an issue is linked to, reread when the server signals a link changed. */
     linkedThreads: createEnvironmentRpcQueryAtomFamily(runtime, {
@@ -540,8 +529,19 @@ export function createIssueEnvironmentAtoms<R, E>(
       if (mode === "manual") owe(registry, atom);
       registry.refresh(atom);
     },
-    listPage: createListPage(),
-    createListPage,
+    /**
+     * A continuation of the listing, run as a command rather than read as a query: a page is
+     * asked for once and laid over the rows held, and a refresh of the first page forgets it.
+     */
+    listPage: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:issues:list-page",
+      tag: WS_METHODS.issuesList,
+      scheduler: commandScheduler,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input]),
+      },
+    }),
     summary,
     detail,
     linked: (
@@ -625,8 +625,6 @@ export interface IssueListTarget {
 export interface MergedIssueList {
   /** One answer per environment that has one, in target order. */
   readonly answers: ReadonlyArray<readonly [EnvironmentId, IssueListResult]>;
-  /** Keys for clients that restart pagination after each successful first-page read. */
-  readonly pageKeys: ReadonlyMap<EnvironmentId, string>;
   /** The first environment that failed outright; the others may still have answered. */
   readonly failure: Cause.Cause<unknown> | null;
   readonly isPending: boolean;
@@ -636,7 +634,6 @@ export interface MergedIssueList {
 
 const NO_ISSUE_LISTS: MergedIssueList = {
   answers: [],
-  pageKeys: new Map(),
   failure: null,
   isPending: false,
   awaitingFirstAnswer: false,
@@ -673,34 +670,22 @@ export function createMergedIssueListAtoms<E>({
     mode: IssueListRefreshMode,
   ) => void;
 }) {
-  // Equal first pages share their value even when later pages changed. Count completed
-  // reads on the individual query so another environment settling cannot advance this one.
-  const versioned = Atom.family((query: ReturnType<typeof list>) =>
-    Atom.make((get) => {
-      const result = get(query);
-      const previous = Option.getOrNull(get.self<{ revision: number }>())?.revision ?? 0;
-      const revision = result._tag === "Success" && !result.waiting ? previous + 1 : previous;
-      return { result, revision };
-    }),
-  );
   const empty = Atom.make(NO_ISSUE_LISTS).pipe(Atom.withLabel("issues:merged-list:empty"));
   const family = Atom.family((key: string) =>
     Atom.make((get): MergedIssueList => {
       const answers: Array<readonly [EnvironmentId, IssueListResult]> = [];
-      const pageKeys = new Map<EnvironmentId, string>();
       let failure: Cause.Cause<unknown> | null = null;
       let isPending = false;
       let awaitingFirstAnswer = false;
       for (const target of JSON.parse(key) as ReadonlyArray<IssueListTarget>) {
-        const { result, revision } = get(versioned(list(target)));
-        pageKeys.set(target.environmentId, String(revision));
+        const result = get(list(target));
         isPending ||= result.waiting;
         awaitingFirstAnswer ||= isAwaitingAnswer(result);
         if (result._tag === "Failure" && failure === null) failure = result.cause;
         const value = Option.getOrNull(AsyncResult.value(result));
         if (value !== null) answers.push([target.environmentId, value]);
       }
-      return { answers, pageKeys, failure, isPending, awaitingFirstAnswer };
+      return { answers, failure, isPending, awaitingFirstAnswer };
     }).pipe(Atom.withLabel(`issues:merged-list:${key}`)),
   );
   const refresh = (
