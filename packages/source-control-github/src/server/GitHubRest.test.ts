@@ -648,7 +648,7 @@ describe("GitHubRest", () => {
     }).pipe(Effect.provide(layer));
   });
 
-  it.effect("keeps a personal compare retry out of the app's merge bases", () => {
+  it.effect.each([200, 502])("isolates a personal compare retry returning %i", (status) => {
     const base = "1".repeat(40);
     const head = "2".repeat(40);
     const personal = "3".repeat(40);
@@ -661,11 +661,10 @@ describe("GitHubRest", () => {
       if (url.pathname.includes("/compare/")) {
         comparisons.push(request.headers.authorization);
         if (comparisons.length === 1) return json({}, { status: 404 });
-        return json({
-          merge_base_commit: {
-            sha: request.headers.authorization === "Bearer first" ? personal : app,
-          },
-        });
+        if (request.headers.authorization === "Bearer first") {
+          return json({ merge_base_commit: { sha: personal } }, { status });
+        }
+        return json({ merge_base_commit: { sha: app } });
       }
       return new Response(url.searchParams.get("ref"));
     });
@@ -690,9 +689,13 @@ describe("GitHubRest", () => {
             held: { source: "app", token: Redacted.make("app"), fingerprint: "installation" },
           }),
         );
-      // Both expansions start with the same app. Only the first may use its personal retry.
+      // Only the first expansion should see the personal retry or its failure.
       const cold = yield* Effect.all([expand, expand], { concurrency: 2 });
-      expect(cold.map((file) => file.oldContents).sort()).toEqual([personal, app]);
+      expect(cold.map((file) => file.oldContents).sort()).toEqual([
+        status === 200 ? personal : base,
+        app,
+      ]);
+      expect(comparisons).toEqual(["Bearer app", "Bearer first", "Bearer app"]);
       expect((yield* expand).oldContents).toBe(app);
       expect((yield* expand).oldContents).toBe(app);
       expect(comparisons).toEqual(["Bearer app", "Bearer first", "Bearer app", "Bearer app"]);

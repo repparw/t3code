@@ -1758,16 +1758,18 @@ export const make = Effect.gen(function* () {
   // Cache.get runs this under the first caller's credential context. The key holds no token.
   const compare = Effect.fn("GitHubPullRequestApi.compare")(function* (request: Comparison) {
     const { host, operation, path } = request;
-    const response = yield* api.rest({ host, operation, path, timeout: DIFF_TIMEOUT });
-    const sha = decodeMergeBase(response.body).pipe(
+    const response = yield* api
+      .rest({ host, operation, path, timeout: DIFF_TIMEOUT })
+      .pipe(Effect.orElseSucceed(() => undefined));
+    const sha = decodeMergeBase(response?.body).pipe(
       Option.map((result) => result.merge_base_commit.sha),
       Option.filter(isCommitSha),
       Option.getOrUndefined,
     );
-    // Equal keys share the lookup, but only the original request object can use a
-    // personal retry. Other callers must let the policy choose their own fallback.
+    // A failed request doesn't say which credential answered. Only share an
+    // unpinned app lookup when we know the app itself answered.
     const privateTo =
-      request.mayRetryAsPersonal && response.credentialSource !== "app" ? request : undefined;
+      request.mayRetryAsPersonal && response?.credentialSource !== "app" ? request : undefined;
     return { sha, privateTo };
   });
   const mergeBases = yield* Cache.makeWith(compare, {
@@ -1838,14 +1840,8 @@ export const make = Effect.gen(function* () {
       fingerprint && fullSha(baseRef) && fullSha(headRef)
         ? Cache.get(mergeBases, request)
         : compare(request);
-    const mergeBase = yield* lookup.pipe(
-      Effect.flatMap(({ sha, privateTo }) =>
-        privateTo && privateTo !== request
-          ? compare(request).pipe(Effect.map((result) => result.sha))
-          : Effect.succeed(sha),
-      ),
-      Effect.orElseSucceed(() => undefined),
-    );
+    const { sha, privateTo } = yield* lookup;
+    const mergeBase = privateTo && privateTo !== request ? (yield* compare(request)).sha : sha;
     // Content reads can fall back to the base tip, but comparing modes there could
     // attribute someone else's chmod to this PR.
     const fallback = operation === "getPullRequestDiff" ? "" : baseRef;
