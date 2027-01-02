@@ -1746,15 +1746,41 @@ export const make = Effect.gen(function* () {
       );
   };
 
-  const mergeBases = yield* Cache.make({
-    capacity: 128,
-    lookup: (_key: string) => Effect.succeed(""),
-  });
+  type Comparison = {
+    readonly host: string;
+    readonly path: string;
+    readonly operation: "getPullRequestDiff" | "getPullRequestDiffFileContents";
+    readonly fingerprint: string | undefined;
+    readonly mayRetryAsPersonal: boolean;
+  };
   const fullSha = (sha: string) => sha.length === 40 || sha.length === 64;
+
+  // Cache.get runs this under the first caller's credential context. The key holds no token.
+  const compare = Effect.fn("GitHubPullRequestApi.compare")(function* (request: Comparison) {
+    const { host, operation, path } = request;
+    const response = yield* api.rest({ host, operation, path, timeout: DIFF_TIMEOUT });
+    const sha = decodeMergeBase(response.body).pipe(
+      Option.map((result) => result.merge_base_commit.sha),
+      Option.filter(isCommitSha),
+      Option.getOrUndefined,
+    );
+    // Equal keys share the lookup, but only the original request object can use a
+    // personal retry. Other callers must let the policy choose their own fallback.
+    const privateTo =
+      request.mayRetryAsPersonal && response.credentialSource !== "app" ? request : undefined;
+    return { sha, privateTo };
+  });
+  const mergeBases = yield* Cache.makeWith(compare, {
+    capacity: 128,
+    timeToLive: (exit) =>
+      exit._tag === "Success" && !exit.value.privateTo && exit.value.sha && fullSha(exit.value.sha)
+        ? "1 hour"
+        : 0,
+  });
 
   const diffRevisions = Effect.fn("GitHubPullRequestApi.diffRevisions")(function* (
     input: DiffInput,
-    operation: "getPullRequestDiff" | "getPullRequestDiffFileContents",
+    operation: Comparison["operation"],
     onlyNew: boolean,
   ) {
     const { owner, name } = parseRepositorySelector(input.repository);
@@ -1795,41 +1821,33 @@ export const make = Effect.gen(function* () {
       return { oldRef: baseRef, headRef };
     }
 
-    // Only reuse immutable comparisons under the credential that made them. An unpinned
-    // app request can be retried with a personal token.
     const host = normalizeHost(input.host);
     const pinned = yield* GitHubRequestPolicy.PinnedGitHubCredential;
     const scoped = yield* GitHubRequestPolicy.GitHubCredentialRepository;
-    const fingerprint = pinned
-      ? pinned.credentialFingerprint
-      : scoped?.host === host && scoped.held?.source !== "app"
-        ? scoped.held?.fingerprint
-        : undefined;
-    const path = `repos/${owner}/${name}/compare/${baseRef}...${headRef}?per_page=1&page=2`;
-    const key =
+    const held = scoped?.host === host ? scoped.held : undefined;
+    const fingerprint = pinned ? pinned.credentialFingerprint : held?.fingerprint;
+    // Page 2 leaves out the file list. The path identifies the repository and both live tips.
+    const request = {
+      host,
+      operation,
+      path: `repos/${owner}/${name}/compare/${baseRef}...${headRef}?per_page=1&page=2`,
+      fingerprint,
+      mayRetryAsPersonal: pinned === null && held?.source === "app",
+    };
+    const lookup =
       fingerprint && fullSha(baseRef) && fullSha(headRef)
-        ? `${fingerprint}\0${host}\0${path}`
-        : undefined;
-    if (key) {
-      const cached = yield* Cache.getOption(mergeBases, key);
-      if (Option.isSome(cached)) return { oldRef: cached.value, headRef };
-    }
-
-    // Page 2 of a compare leaves out the file list. Content reads can fall back to the base
-    // tip, but comparing modes there could attribute someone else's chmod to this PR.
-    const mergeBase = yield* api
-      .rest({ host: input.host, operation, path, timeout: DIFF_TIMEOUT })
-      .pipe(
-        Effect.map(({ body }) =>
-          decodeMergeBase(body).pipe(
-            Option.map((compare) => compare.merge_base_commit.sha),
-            Option.filter(isCommitSha),
-            Option.getOrUndefined,
-          ),
-        ),
-        Effect.orElseSucceed(() => undefined),
-      );
-    if (key && mergeBase && fullSha(mergeBase)) yield* Cache.set(mergeBases, key, mergeBase);
+        ? Cache.get(mergeBases, request)
+        : compare(request);
+    const mergeBase = yield* lookup.pipe(
+      Effect.flatMap(({ sha, privateTo }) =>
+        privateTo && privateTo !== request
+          ? compare(request).pipe(Effect.map((result) => result.sha))
+          : Effect.succeed(sha),
+      ),
+      Effect.orElseSucceed(() => undefined),
+    );
+    // Content reads can fall back to the base tip, but comparing modes there could
+    // attribute someone else's chmod to this PR.
     const fallback = operation === "getPullRequestDiff" ? "" : baseRef;
     return { oldRef: mergeBase ?? fallback, headRef };
   });

@@ -648,6 +648,59 @@ describe("GitHubRest", () => {
     }).pipe(Effect.provide(layer));
   });
 
+  it.effect("keeps a personal compare retry out of the app's merge bases", () => {
+    const base = "1".repeat(40);
+    const head = "2".repeat(40);
+    const personal = "3".repeat(40);
+    const app = "4".repeat(40);
+    const comparisons: Array<string | undefined> = [];
+    const { layer } = harness((request) => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith("/pulls/7"))
+        return json({ base: { sha: base }, head: { sha: head } });
+      if (url.pathname.includes("/compare/")) {
+        comparisons.push(request.headers.authorization);
+        if (comparisons.length === 1) return json({}, { status: 404 });
+        return json({
+          merge_base_commit: {
+            sha: request.headers.authorization === "Bearer first" ? personal : app,
+          },
+        });
+      }
+      return new Response(url.searchParams.get("ref"));
+    });
+    return Effect.gen(function* () {
+      const api = yield* GitHubPullRequestApi.make.pipe(Effect.provide(GitHubAppAccess.layer));
+      const host = "github.com";
+      const repository = "acme/web";
+      const expand = api
+        .getPullRequestDiffFileContents({
+          cwd: "/w",
+          host,
+          repository,
+          number: 7,
+          changeType: "change",
+          oldPath: "a",
+          newPath: "a",
+        })
+        .pipe(
+          Effect.provideService(GitHubRequestPolicy.GitHubCredentialRepository, {
+            host,
+            repository,
+            held: { source: "app", token: Redacted.make("app"), fingerprint: "installation" },
+          }),
+        );
+      // Both expansions start with the same app. Only the first may use its personal retry.
+      const cold = yield* Effect.all([expand, expand], { concurrency: 2 });
+      expect(cold.map((file) => file.oldContents).sort()).toEqual([personal, app]);
+      expect((yield* expand).oldContents).toBe(app);
+      expect((yield* expand).oldContents).toBe(app);
+      expect(comparisons).toEqual(["Bearer app", "Bearer first", "Bearer app", "Bearer app"]);
+    }).pipe(
+      Effect.provide(Layer.mergeAll(layer, TestSourceControlHost.layer(), NodeServices.layer)),
+    );
+  });
+
   it.effect("refuses to send a pinned credential to another host", () => {
     const { layer, requests } = harness(() => json({}));
     return Effect.gen(function* () {
