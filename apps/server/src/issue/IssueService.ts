@@ -588,7 +588,11 @@ const make = Effect.gen(function* () {
     }
     const unusable = new Map<string, string>();
     const usable = new Set<string>();
+    const retries: number[] = [];
     const recordFailure = (project: SupportedProject, failure: IssueTrackerError) => {
+      if (failure.reason === "rate-limited" && failure.retryAt !== undefined) {
+        retries.push(failure.retryAt);
+      }
       if (isTrackerUnusable(failure)) unusable.set(viewerKey(project), trackerDetail(failure));
       else usable.add(project.host);
     };
@@ -659,6 +663,25 @@ const make = Effect.gen(function* () {
         }),
       { concurrency: SCOPE_CONCURRENCY, discard: true },
     );
+
+    // Concurrent Retry-After responses can extend the same account's pause.
+    const [accounts] = hostAccounts.values();
+    const oneAccount = hostAccounts.size === 1 && accounts?.size === 1;
+    if (
+      continuing === undefined &&
+      slices.length === 0 &&
+      retries.length > 0 &&
+      retries.length === errors.length &&
+      (oneAccount || retries.every((time) => time === retries[0]))
+    ) {
+      const retryAt = Math.max(...retries);
+      return yield* new IssueOperationError({
+        operation: "list",
+        reason: "rate-limited",
+        retryAt,
+        detail: `Issue requests are paused due to a rate limit. ${SourceControlRateLimit.retryHint(retryAt)}`,
+      });
+    }
 
     for (const [host, accounts] of hostAccounts) {
       const details = [...accounts].map((account) => unusable.get(account));
