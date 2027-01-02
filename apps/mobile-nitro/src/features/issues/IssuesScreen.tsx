@@ -1,6 +1,7 @@
 import { useAtom, useAtomValue } from "@effect/atom-react";
 import {
-  continueIssuePage,
+  applyIssueContinuations,
+  createIssuePageRereader,
   type EnvironmentIssueEntry,
   groupIssues,
   type HeldIssuePage,
@@ -14,10 +15,11 @@ import {
 import { issueKeyIncludesScope } from "@t3tools/client-runtime/issue-presentation";
 import type { MergedIssueList } from "@t3tools/client-runtime/state/issues";
 import { issueTrackerDetailText } from "@t3tools/client-runtime/state/issue-trackers";
-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { environmentConnectionAtom, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   IssueInvolvement,
+  IssueListCursors,
   IssueListInput,
   IssueListSort,
   IssueListState,
@@ -36,6 +38,7 @@ import {
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
 import { ListDataSource, List, type ListRenderers, Text, View } from "nitro-ui-renderer";
 
+import { connectionAtomRuntime } from "../../connection/runtime.ts";
 import { type MessageResolver, m as mNow, useMessages } from "../../i18n/messages.ts";
 import { useSelectedSplitDetail } from "../../navigation/rootNavigation.ts";
 import { selectSplitDetail, useIsSplitExpanded, useSplitRole } from "../../navigation/splitView.ts";
@@ -320,17 +323,42 @@ export function IssuesScreen() {
         (project === null || environment.environmentId === project.environmentId),
     )
     .map((environment) => ({ environmentId: environment.environmentId, input }));
-  const list = useAtomValue(mergedIssueLists.atom(targets));
+  const listAtom = mergedIssueLists.atom(targets);
+  const list = useAtomValue(listAtom);
   const returning = useAtomValue(appReturningAtom);
   const listKey = JSON.stringify(targets);
-  // The pull-to-refresh spinner follows the reads it started, on the list it started on.
-  if (pulledKey !== null && (pulledKey !== listKey || !list.isPending)) setPulledKey(null);
 
   const [pagesState, setPagesState] = useState<{
     readonly generation: number;
     readonly map: ReadonlyMap<EnvironmentId, HeldIssuePage>;
     readonly loadingMore: boolean;
   }>({ generation: 0, map: new Map(), loadingMore: false });
+  if (pulledKey !== null && (pulledKey !== listKey || !list.isPending)) {
+    setPulledKey(null);
+    if (pulledKey === listKey) {
+      // A pull can reuse page one even when later issues changed. Check the query's own
+      // connection because an offline cache hit also settles as a success.
+      const map = new Map(pagesState.map);
+      for (const target of targets) {
+        const page = map.get(target.environmentId);
+        if (!page || Object.keys(page.depth).length === 0) continue;
+        const result = appAtomRegistry.get(issues.list(target));
+        const connection = appAtomRegistry.get(
+          environmentConnectionAtom(connectionAtomRuntime, target.environmentId),
+        );
+        const rereading =
+          connection._tag === "Success" &&
+          connection.value?.[0].phase === "connected" &&
+          result._tag === "Success" &&
+          !result.waiting &&
+          result.value === page.answer
+            ? result.value
+            : null;
+        if (page.rereading !== rereading) map.set(target.environmentId, { ...page, rereading });
+      }
+      setPagesState({ ...pagesState, map });
+    }
+  }
   // The label and assignee filters change on their picker screen; pages past the head go with them.
   const filtersKey = JSON.stringify([labels, assignee?.login ?? null]);
   const [pagesScope, setPagesScope] = useState({ filtersKey, listKey });
@@ -342,54 +370,93 @@ export function IssuesScreen() {
       loadingMore: false,
     }));
   }
-  const activeListKey = useRef<string | null>(null);
+  const activePages = useRef<{
+    requests: Map<EnvironmentId, AbortController>;
+    reread: ReturnType<typeof createIssuePageRereader>;
+  } | null>(null);
+  // Cancel outstanding page requests on a pull, filter change or unmount.
   useLayoutEffect(() => {
-    activeListKey.current = listKey;
+    const requests = new Map<EnvironmentId, AbortController>();
+    activePages.current = { requests, reread: createIssuePageRereader() };
     return () => {
-      activeListKey.current = null;
+      activePages.current = null;
+      for (const request of requests.values()) request.abort();
     };
-  }, [listKey]);
+  }, [pagesState.generation]);
   const held = useMemo(
     () => holdIssuePages(list.answers, pagesState.map, listKey),
     [list.answers, pagesState.map, listKey],
   );
-  const continuable = [...held].filter(([, page]) => Object.keys(page.nextCursors).length > 0);
+  const readPage = async (
+    environmentId: EnvironmentId,
+    cursors: IssueListCursors,
+    requests: Map<EnvironmentId, AbortController>,
+  ) => {
+    const request = requests.get(environmentId) ?? new AbortController();
+    requests.set(environmentId, request);
+    const result = await runAtomCommand(
+      appAtomRegistry,
+      issues.listPage,
+      { environmentId, input: { ...input, cursors } },
+      { reportFailure: false, signal: request.signal },
+    );
+    return result._tag === "Success"
+      ? result.value
+      : { failure: commandError(result) ?? mNow(msg("The next page failed.")) };
+  };
 
+  // Reread the loaded depth under a changed first page.
+  useEffect(() => {
+    const active = activePages.current;
+    if (!active || pulledKey !== null || pagesState.loadingMore) return;
+    // A newer reread can start at the same cursor while the old one is still in flight.
+    active.reread(
+      held,
+      (id, cursors) => {
+        active.requests.get(id)?.abort();
+        active.requests.delete(id);
+        return readPage(id, cursors, active.requests);
+      },
+      (id, next) => {
+        if (activePages.current !== active) return;
+        const answers = appAtomRegistry.get(listAtom).answers;
+        if (answers.find(([key]) => key === id)?.[1] !== next.answer) return;
+        setPagesState((current) =>
+          current.generation === pagesState.generation
+            ? { ...current, map: new Map(current.map).set(id, next) }
+            : current,
+        );
+      },
+    );
+  });
+
+  const rereading = [...held.values()].some((page) => page.rereading !== null);
+  const loadingMore = pagesState.loadingMore || rereading || pulledKey !== null;
   const loadMore = (retry: boolean) => {
-    if (pagesState.loadingMore || continuable.length === 0) return;
+    const active = activePages.current;
+    if (!active || loadingMore) return;
+    const continuable = [...held].filter(([, page]) => Object.keys(page.nextCursors).length > 0);
+    if (continuable.length === 0) return;
     // A failed page waits for Try again rather than re-firing on every Load more.
     if (!retry && [...held.values()].some((page) => page.moreFailure)) return;
-    const requestListKey = listKey;
     const requestGeneration = pagesState.generation;
     setPagesState((current) =>
       current.generation === requestGeneration ? { ...current, loadingMore: true } : current,
     );
     void Promise.all(
-      continuable.map(async ([environmentId, page]) => {
-        const result = await runAtomCommand(
-          appAtomRegistry,
-          issues.listPage,
-          { environmentId, input: { ...input, cursors: page.nextCursors } },
-          { reportFailure: false },
-        );
-        const failure = commandError(result);
-        return [
-          environmentId,
-          continueIssuePage(
-            page,
-            result._tag === "Success"
-              ? result.value
-              : { failure: failure ?? mNow(msg("The next page failed.")) },
-          ),
-        ] as const;
-      }),
+      continuable.map(async ([environmentId, page]) => ({
+        environmentId,
+        page,
+        result: await readPage(environmentId, page.nextCursors, active.requests),
+      })),
     ).then((loaded) => {
-      if (activeListKey.current !== requestListKey) return;
+      if (activePages.current !== active) return;
+      const { answers } = appAtomRegistry.get(listAtom);
       setPagesState((current) =>
         current.generation === requestGeneration
           ? {
               generation: current.generation,
-              map: new Map([...held, ...loaded]),
+              map: applyIssueContinuations(current.map, answers, listKey, loaded),
               loadingMore: false,
             }
           : current,
@@ -642,7 +709,7 @@ export function IssuesScreen() {
               type: "more" as const,
               // Each page mounts a new footer, so one still in view asks for the next.
               key: `more:${model.entries.length}:${model.moreFailure === null ? "" : "error"}`,
-              data: { loading: pagesState.loadingMore, failure: model.moreFailure },
+              data: { loading: loadingMore, failure: model.moreFailure },
             },
           ]
         : []),
@@ -652,7 +719,11 @@ export function IssuesScreen() {
   const refresh = () => {
     if (pulledKey !== null || targets.length === 0) return;
     setPulledKey(listKey);
-    resetPages();
+    setPagesState((current) => ({
+      ...current,
+      generation: current.generation + 1,
+      loadingMore: false,
+    }));
     mergedIssueLists.refresh(appAtomRegistry, targets, "manual");
   };
 
