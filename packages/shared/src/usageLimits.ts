@@ -1,4 +1,4 @@
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, IsoDateTime, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -565,6 +565,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
 /** Hub accounts whose read failed and that no other report shows as a row, with their names. */
 export function unshownFailedHubAccounts(
   presentations: LimitPresentations,
+  includeEmail = true,
 ): ReadonlyMap<UsageLimitSourceAccount, string> {
   const resolveKey = limitAccountKeyResolver(presentations);
   const shownRows = new Set<string>();
@@ -590,7 +591,7 @@ export function unshownFailedHubAccounts(
         const row = hubRowKey(resolveKey, environmentId, source, account);
         if (shownRows.has(row)) continue;
         shownRows.add(row);
-        failed.set(account, account.email ?? hubAccountName(account));
+        failed.set(account, (includeEmail ? account.email : undefined) ?? hubAccountName(account));
       }
     }
   }
@@ -991,12 +992,13 @@ export function limitsNotice(
 export function collectLimitNotices(
   presentations: LimitPresentations,
   copy: LimitNoticeCopy = DEFAULT_LIMIT_NOTICE_COPY,
+  options?: { readonly includeEmail?: boolean | undefined },
 ): readonly string[] {
   const label = (environmentLabel: string, subject: string) =>
     presentations.size > 1 ? `${environmentLabel} · ${subject}` : subject;
   const notices = new Set<string>();
   // A failed hub read needs no notice when another report already shows the account's row.
-  const failedAccounts = unshownFailedHubAccounts(presentations);
+  const failedAccounts = unshownFailedHubAccounts(presentations, options?.includeEmail ?? true);
   for (const presentation of presentations.values()) {
     const environmentLabel = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
@@ -1041,8 +1043,92 @@ export function collectLimitNotices(
   return [...notices];
 }
 
-export function remainingPercent(window: ServerProviderUsageWindow): number {
+export function remainingPercent(window: Pick<ServerProviderUsageWindow, "usedPercent">): number {
   return Math.round(100 - Math.max(0, Math.min(100, window.usedPercent)));
+}
+
+function readingAgeSeconds(readAt: string, checkedAt: string): number | null {
+  const readMs = Date.parse(readAt);
+  const checkedMs = Date.parse(checkedAt);
+  if (!Number.isFinite(readMs) || !Number.isFinite(checkedMs)) return null;
+  return Math.max(0, Math.floor((readMs - checkedMs) / 1_000));
+}
+
+export interface CachedUsageLimitsReportInput {
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly providers: readonly ServerProvider[];
+  readonly usageLimitSources?: UsageLimitSourceSnapshots | undefined;
+  readonly readAt: IsoDateTime;
+  readonly includeEmail?: boolean | undefined;
+}
+
+/**
+ * Shared read-only cached usage-limits projection used by `t3 usage limits` and MCP `usage_limits`.
+ * Reads only cached snapshots (no refresh or inference), deduplicates accounts, omits signed-out
+ * providers and reset-credit redemption handles, and reports remaining percentages and freshness.
+ */
+export function buildCachedUsageLimitsReport(input: CachedUsageLimitsReportInput) {
+  const includeEmail = input.includeEmail ?? true;
+  const presentations: LimitPresentations = new Map([
+    [
+      input.environmentId,
+      {
+        entry: { target: { label: input.environmentLabel } },
+        serverConfig: {
+          providers: input.providers.filter(
+            (provider) => provider.auth.status !== "unauthenticated",
+          ),
+          ...(input.usageLimitSources !== undefined
+            ? { usageLimitSources: input.usageLimitSources }
+            : {}),
+        },
+      },
+    ],
+  ]);
+  const reportWindow = <T extends Pick<ServerProviderUsageWindow, "usedPercent">>(window: T) => ({
+    ...window,
+    remainingPercent: remainingPercent(window),
+  });
+  return {
+    readAt: input.readAt,
+    cached: true as const,
+    accounts: collectLimitAccounts(presentations).map((account) => ({
+      id: account.key,
+      driver: account.driver,
+      displayName: account.displayName,
+      ...(includeEmail && account.email !== undefined ? { email: account.email } : {}),
+      ...(account.plan !== undefined ? { plan: account.plan } : {}),
+      sourceLabel: account.sourceLabel,
+      limits: {
+        checkedAt: account.limits.checkedAt,
+        ageSeconds: readingAgeSeconds(input.readAt, account.limits.checkedAt),
+        windows: account.limits.windows.map(reportWindow),
+        ...(account.limits.zeroSpendCap === true ? { zeroSpendCap: true } : {}),
+        ...(account.limits.resetCredits
+          ? {
+              resetCredits: {
+                availableCount: account.limits.resetCredits.availableCount,
+                ...(account.limits.resetCredits.nextExpiresAt !== undefined
+                  ? { nextExpiresAt: account.limits.resetCredits.nextExpiresAt }
+                  : {}),
+              },
+            }
+          : {}),
+      },
+    })),
+    quotaSources: collectHttpQuotaSources(presentations).map((source) => ({
+      id: source.id,
+      label: source.label,
+      checkedAt: source.checkedAt,
+      ageSeconds: readingAgeSeconds(input.readAt, source.checkedAt),
+      accounts: (source.quotaAccounts ?? []).map((account) => ({
+        ...account,
+        windows: account.windows.map(reportWindow),
+      })),
+    })),
+    notices: [...collectLimitNotices(presentations, undefined, { includeEmail })],
+  };
 }
 
 export function usageLimitDisplayPercent(remaining: number, showUsed: boolean): number {

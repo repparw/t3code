@@ -2,11 +2,13 @@ import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
 
+import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
+import * as UsageLimitsService from "../../../usage/UsageLimitsService.ts";
 import { readCaller } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -29,6 +31,27 @@ const handlers = {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
       return yield* service.capabilities(scope, input);
+    }),
+  ),
+  usage_limits: McpToolAccess.reads(() =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      if (!scope.capabilities.has("orchestration")) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: "This MCP credential does not grant orchestration capabilities.",
+        });
+      }
+      const environment = yield* ServerEnvironment.ServerEnvironment;
+      const descriptor = yield* environment.getDescriptor;
+      if (descriptor.environmentId !== scope.environmentId) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: "This credential belongs to another environment.",
+        });
+      }
+      const service = yield* UsageLimitsService.UsageLimitsService;
+      return yield* service.readCached();
     }),
   ),
   delegate_task: McpToolAccess.actsAsCaller((input) =>

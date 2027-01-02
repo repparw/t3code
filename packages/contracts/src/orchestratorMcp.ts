@@ -59,6 +59,8 @@ import {
 } from "./model.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+import { ServerProviderUsageWindow } from "./providerUsageLimits.ts";
+import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
 
 const OrchestratorMcpPrompt = TrimmedNonEmptyString.check(Schema.isMaxLength(120_000));
 export const ORCHESTRATOR_MCP_TITLE_MAX_LENGTH = 512;
@@ -1418,6 +1420,77 @@ export const OrchestratorMcpDeleteScheduledTaskResult = Schema.Struct({
 });
 export type OrchestratorMcpDeleteScheduledTaskResult =
   typeof OrchestratorMcpDeleteScheduledTaskResult.Type;
+
+export const OrchestratorMcpUsageLimitsInput = Schema.Struct({
+  environmentId: OrchestratorMcpEnvironmentTarget,
+});
+export type OrchestratorMcpUsageLimitsInput = typeof OrchestratorMcpUsageLimitsInput.Type;
+
+const OrchestratorMcpUsageLimitWindow = Schema.Struct({
+  id: ServerProviderUsageWindow.fields.id,
+  kind: ServerProviderUsageWindow.fields.kind,
+  label: ServerProviderUsageWindow.fields.label,
+  modelIds: ServerProviderUsageWindow.fields.modelIds,
+  providerIds: ServerProviderUsageWindow.fields.providerIds,
+  usedPercent: ServerProviderUsageWindow.fields.usedPercent,
+  remainingPercent: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
+  resetsAt: ServerProviderUsageWindow.fields.resetsAt,
+  overageAllowed: ServerProviderUsageWindow.fields.overageAllowed,
+  windowDurationMins: ServerProviderUsageWindow.fields.windowDurationMins,
+});
+
+const OrchestratorMcpUsageLimitResetCredits = Schema.Struct({
+  availableCount: NonNegativeInt,
+  nextExpiresAt: Schema.optional(IsoDateTime),
+});
+
+const OrchestratorMcpUsageLimitAccount = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  driver: ProviderDriverKind,
+  displayName: Schema.NullOr(Schema.String),
+  plan: Schema.optional(TrimmedNonEmptyString),
+  sourceLabel: Schema.NullOr(Schema.String),
+  limits: Schema.Struct({
+    checkedAt: IsoDateTime,
+    ageSeconds: Schema.NullOr(NonNegativeInt),
+    windows: Schema.Array(OrchestratorMcpUsageLimitWindow),
+    zeroSpendCap: Schema.optional(Schema.Boolean),
+    resetCredits: Schema.optional(OrchestratorMcpUsageLimitResetCredits),
+  }),
+});
+
+const OrchestratorMcpHttpQuotaWindow = Schema.Struct({
+  id: ServerProviderUsageWindow.fields.id,
+  kind: ServerProviderUsageWindow.fields.kind,
+  label: ServerProviderUsageWindow.fields.label,
+  usedPercent: ServerProviderUsageWindow.fields.usedPercent,
+  remainingPercent: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
+  resetsAt: ServerProviderUsageWindow.fields.resetsAt,
+});
+
+const OrchestratorMcpHttpQuotaSource = Schema.Struct({
+  id: UsageLimitSourceId,
+  label: TrimmedNonEmptyString,
+  checkedAt: IsoDateTime,
+  ageSeconds: Schema.NullOr(NonNegativeInt),
+  accounts: Schema.Array(
+    Schema.Struct({
+      id: TrimmedNonEmptyString,
+      label: TrimmedNonEmptyString,
+      providerInstanceId: Schema.optional(ProviderInstanceId),
+      windows: Schema.Array(OrchestratorMcpHttpQuotaWindow),
+    }),
+  ),
+});
+
+export const OrchestratorMcpUsageLimitsResult = Schema.Struct({
+  readAt: IsoDateTime,
+  cached: Schema.Literal(true),
+  accounts: Schema.Array(OrchestratorMcpUsageLimitAccount),
+  quotaSources: Schema.Array(OrchestratorMcpHttpQuotaSource),
+  notices: Schema.Array(Schema.String),
+});
+export type OrchestratorMcpUsageLimitsResult = typeof OrchestratorMcpUsageLimitsResult.Type;
 
 export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFailure>()(
   "OrchestratorMcpFailure",
